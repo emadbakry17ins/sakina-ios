@@ -21,7 +21,7 @@ targets:
     info:
       path: Sakina/Info.plist
       properties:
-        CFBundleDisplayName: Sakina
+        CFBundleDisplayName: سَكِيْنَةْ
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSLocationWhenInUseUsageDescription: "تستخدم سكينة موقعك أثناء استخدام التطبيق فقط لحساب مواقيت الصلاة والأذان بدقة في مدينتك."

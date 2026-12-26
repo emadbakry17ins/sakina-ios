@@ -282,6 +282,13 @@ private struct SakinaSystemVolume: UIViewRepresentable {
     func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
+private struct SplashLogoFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = nextValue()
+    }
+}
+
 struct ContentView: View {
     // Widget action waiting to run in the page: resume / playpause / next /
     // prev / shuffle / repeat / prayer / adhan (sakina://<action>).
@@ -292,10 +299,13 @@ struct ContentView: View {
     // progress + stability — never by a fixed timer. It only leaves
     // when the page reports ready, or switches to a retry state if
     // the load fails / exceeds the emergency limit.
-    enum SplashPhase: Equatable { case loading, failed, done }
+    enum SplashPhase: Equatable { case loading, failed, dismissing, done }
     @State private var splashPhase: SplashPhase = .loading
     @State private var loadProgress: Double = 0.02
     @State private var reloadToken = 0
+    @State private var homeLogoTargetFrame: CGRect?
+    @State private var splashLogoFrame: CGRect = .zero
+    private let splashExitDuration: Double = 0.42
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         ZStack {
@@ -309,11 +319,19 @@ struct ContentView: View {
                     // Monotonic: estimatedProgress can dip on redirects.
                     loadProgress = max(loadProgress, min(value, 0.97))
                 },
-                onReady: {
-                    guard splashPhase != .done else { return }
+                onReady: { targetFrame in
+                    guard splashPhase == .loading || splashPhase == .failed else {
+                        return
+                    }
                     loadProgress = 1
-                    withAnimation(.easeOut(duration: 0.35)) {
-                        splashPhase = .done
+                    homeLogoTargetFrame = targetFrame
+                    withAnimation(.easeInOut(duration: splashExitDuration)) {
+                        splashPhase = .dismissing
+                    }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + splashExitDuration) {
+                        guard self.splashPhase == .dismissing else { return }
+                        self.splashPhase = .done
                     }
                 },
                 onFail: {
@@ -371,7 +389,9 @@ struct ContentView: View {
             }
         if splashPhase != .done {
             splashView
-                .transition(.opacity)
+                .opacity(splashPhase == .dismissing ? 0 : 1)
+                .animation(.easeInOut(duration: splashExitDuration),
+                           value: splashPhase)
                 .task(id: reloadToken) {
                     // Emergency limit only: if the page is still not
                     // ready after 30s, stop pretending and offer a
@@ -393,6 +413,21 @@ struct ContentView: View {
 
     private var splashView: some View {
         GeometryReader { geo in
+            let globalFrame = geo.frame(in: .global)
+            let targetFrame = homeLogoTargetFrame.map { frame in
+                CGRect(x: frame.minX - globalFrame.minX,
+                       y: frame.minY - globalFrame.minY,
+                       width: frame.width, height: frame.height)
+            }
+            let canPositionLogo = splashPhase == .dismissing
+                && targetFrame != nil && !splashLogoFrame.isEmpty
+            let logoOffset = targetFrame.map { frame in
+                CGSize(width: frame.midX - splashLogoFrame.midX,
+                       height: frame.midY - splashLogoFrame.midY)
+            } ?? .zero
+            let logoScale = targetFrame.map {
+                $0.width / max(splashLogoFrame.width, 1)
+            } ?? 1
             ZStack {
                 // Matches LaunchBackground (the icon's ivory), so the
                 // system launch screen and this view are seamless —
@@ -408,6 +443,18 @@ struct ContentView: View {
                         .scaledToFit()
                         .frame(width: min(geo.size.width * 0.78, 340),
                                height: min(geo.size.width * 0.78, 340))
+                        .background {
+                            GeometryReader { imageGeo in
+                                Color.clear.preference(
+                                    key: SplashLogoFramePreferenceKey.self,
+                                    value: imageGeo.frame(
+                                        in: .named("splashOverlay")))
+                            }
+                        }
+                        .scaleEffect(canPositionLogo ? logoScale : 1)
+                        .offset(canPositionLogo ? logoOffset : .zero)
+                        .animation(.easeInOut(duration: splashExitDuration),
+                                   value: splashPhase)
                         .accessibilityLabel("سَكِينَة")
                     Text("إِلَّا مَنْ أَتَى اللَّهَ بِقَلْبٍ سَلِيمٍ")
                         .font(.title3.weight(.semibold))
@@ -442,6 +489,13 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .coordinateSpace(name: "splashOverlay")
+        }
+        .onPreferenceChange(SplashLogoFramePreferenceKey.self) { frame in
+            guard frame != .zero,
+                  splashPhase != .dismissing, splashPhase != .done,
+                  frame != splashLogoFrame else { return }
+            splashLogoFrame = frame
         }
     }
 }
@@ -452,7 +506,7 @@ struct WebView: UIViewRepresentable {
     var reloadToken: Int = 0
     var onShowSystemVolume: () -> Void = {}
     var onProgress: (Double) -> Void = { _ in }
-    var onReady: () -> Void = {}
+    var onReady: (CGRect?) -> Void = { _ in }
     var onFail: () -> Void = {}
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> WKWebView {
@@ -2136,6 +2190,66 @@ struct WebView: UIViewRepresentable {
             if parent.pendingAction != nil { performWhenReady() }
             if !readyReported { checkPageStable(webView, attempt: 0) }
         }
+        private func readHomeLogoTarget(
+            _ webView: WKWebView,
+            completion: @escaping (CGRect?) -> Void) {
+            webView.callAsyncJavaScript(
+                """
+                (() => {
+                  const header = document.querySelector(
+                    'body[data-view=home] header');
+                  if (!header) return null;
+                  const h = header.getBoundingClientRect();
+                  const p = getComputedStyle(header, '::before');
+                  const pseudoWidth = parseFloat(p.width);
+                  const pseudoHeight = parseFloat(p.height);
+                  const rem = parseFloat(getComputedStyle(
+                    document.documentElement).fontSize) || 16;
+                  const width = Math.min(window.innerWidth * 0.94, 31 * rem);
+                  const height = width * 978 / 900;
+                  const x = h.x + (pseudoWidth - width) / 2;
+                  const y = h.y + (pseudoHeight - height) * 0.43;
+                  if (![x, y, width, height, window.innerWidth,
+                        window.innerHeight].every(Number.isFinite)) return null;
+                  return {x, y, width, height,
+                    viewportWidth: window.innerWidth,
+                    viewportHeight: window.innerHeight};
+                })()
+                """,
+                arguments: [:], in: nil, in: .page,
+                completionHandler: { [weak webView] result in
+                    guard let webView else { completion(nil); return }
+                    DispatchQueue.main.async {
+                        guard case .success(let value) = result,
+                              let rect = value as? [String: Any],
+                              let x = (rect["x"] as? NSNumber)?.doubleValue,
+                              let y = (rect["y"] as? NSNumber)?.doubleValue,
+                              let width = (rect["width"] as? NSNumber)?.doubleValue,
+                              let height = (rect["height"] as? NSNumber)?.doubleValue,
+                              let viewportWidth =
+                                (rect["viewportWidth"] as? NSNumber)?.doubleValue,
+                              let viewportHeight =
+                                (rect["viewportHeight"] as? NSNumber)?.doubleValue,
+                              viewportWidth > 0, viewportHeight > 0,
+                              webView.bounds.width > 0,
+                              webView.bounds.height > 0 else {
+                            completion(nil)
+                            return
+                        }
+                        let scaleX = webView.bounds.width
+                            / CGFloat(viewportWidth)
+                        let scaleY = webView.bounds.height
+                            / CGFloat(viewportHeight)
+                        let viewportRect = CGRect(
+                            x: CGFloat(x) * scaleX,
+                            y: CGFloat(y) * scaleY,
+                            width: CGFloat(width) * scaleX,
+                            height: CGFloat(height) * scaleY)
+                        completion(webView.convert(viewportRect, to: nil))
+                    }
+                })
+        }
+
         /// Splash readiness = load finished AND the page has painted
         /// real content (two animation frames with a non-empty body),
         /// not merely didFinish. Retries briefly while the SPA boots;
@@ -2158,7 +2272,13 @@ struct WebView: UIViewRepresentable {
                 switch result {
                 case .success(let value) where (value as? Bool) == true:
                     self.readyReported = true
-                    self.parent.onReady()
+                    let readyReloadToken = self.parent.reloadToken
+                    self.readHomeLogoTarget(webView) { [weak self] frame in
+                        guard let self,
+                              self.parent.reloadToken == readyReloadToken,
+                              self.readyReported else { return }
+                        self.parent.onReady(frame)
+                    }
                 default:
                     if attempt < 20 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
