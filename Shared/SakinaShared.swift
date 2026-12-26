@@ -985,7 +985,10 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             SakinaState.repeatOne.toggle()
         case "stop":
             // Page started its own track: native must not double-play.
-            clearSleep(); pause(); SakinaState.nativeActive = false
+            clearSleep()
+            pause()
+            SakinaState.nativeActive = false
+            updateTrackNavigationCommands()
         default: break
         }
         notifyChanged()
@@ -1032,6 +1035,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             // native engine owns playback (it blocks page sync).
             SakinaState.isPlaying = false
             SakinaState.nativeActive = false
+            updateTrackNavigationCommands()
             SakinaState.updatedAt = Date().timeIntervalSince1970
             notifyChanged()
             return
@@ -1219,9 +1223,12 @@ final class NativePlayer: NSObject, @unchecked Sendable {
 
     @MainActor
     private func configureRemote() {
-        guard !remoteConfigured else { return }
-        remoteConfigured = true
         let c = MPRemoteCommandCenter.shared()
+        guard !remoteConfigured else {
+            updateTrackNavigationCommands()
+            return
+        }
+        remoteConfigured = true
         c.playCommand.addTarget { [weak self] _ in self?.play(); return .success }
         c.pauseCommand.addTarget { [weak self] _ in self?.pause(); return .success }
         c.togglePlayPauseCommand.addTarget { [weak self] _ in
@@ -1232,9 +1239,24 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             guard let e = event as? MPChangePlaybackPositionCommandEvent
             else { return .commandFailed }
             self?.seek(to: e.positionTime); return .success }
+        updateTrackNavigationCommands()
     }
 
+    /// Remote commands default to enabled. Keep skip buttons out of the
+    /// native transport UI so next/previous occupy the track-navigation slots.
+    @MainActor
+    private func updateTrackNavigationCommands() {
+        let c = MPRemoteCommandCenter.shared()
+        let canNavigate = SakinaState.nativeActive && SakinaState.queue.count > 1
+        c.nextTrackCommand.isEnabled = canNavigate
+        c.previousTrackCommand.isEnabled = canNavigate
+        c.skipForwardCommand.isEnabled = false
+        c.skipBackwardCommand.isEnabled = false
+    }
+
+    @MainActor
     private func updateNowPlaying(_ track: SakinaTrack) {
+        updateTrackNavigationCommands()
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.reciter,
