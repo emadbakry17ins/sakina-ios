@@ -447,6 +447,10 @@ enum SakinaState {
         get { SakinaShared.defaults.bool(forKey: "isPlaying") }
         set { SakinaShared.defaults.set(newValue, forKey: "isPlaying") }
     }
+    static var playbackPending: Bool {
+        get { nativeActive && SakinaShared.defaults.bool(forKey: "native-play-pending") }
+        set { SakinaShared.defaults.set(newValue, forKey: "native-play-pending") }
+    }
     static var duration: Double {
         get { cleanSeconds(SakinaShared.defaults.double(forKey: "duration")) }
         set { SakinaShared.defaults.set(cleanSeconds(newValue), forKey: "duration") }
@@ -837,6 +841,9 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     static let shared = NativePlayer()
     private var player: AVPlayer?
     private var itemStatusObservation: NSKeyValueObservation?
+    private var playbackStatusObservation: NSKeyValueObservation?
+    private var wantsPlayback = false
+    private var pendingWarmRetry: Task<Void, Never>?
     private var artworkCache: [String: MPMediaItemArtwork] = [:]
     private var endObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
@@ -939,7 +946,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 guard let self else { return }
                 switch type {
                 case .began:
-                    if self.player?.timeControlStatus == .playing
+                    if self.wantsPlayback || self.player?.timeControlStatus == .playing
                         || SakinaState.isPlaying {
                         self.pause()
                         // After pause(): a later user pause clears this.
@@ -971,7 +978,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     func handle(_ action: String) {
         switch action {
         case "playpause", "resume":
-            if player?.timeControlStatus == .playing { pause() } else { play() }
+            if wantsPlayback || player?.timeControlStatus == .playing { pause() } else { play() }
         case "next": step(1)
         case "prev": step(-1)
         case "shuffle":
@@ -1007,7 +1014,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         // livePosition now counts from the new spot.
         if let player {
             player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
-            if SakinaState.isPlaying { player.play() }
+            if wantsPlayback { player.play() }
             if let track = SakinaState.current { updateNowPlaying(track) }
         }
         notifyChanged()
@@ -1031,31 +1038,76 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     private func play() {
         guard let track = SakinaState.current, let url = URL(string: track.url),
               url.scheme == "https" || url.scheme == "http" else {
-            // Nothing playable: never leave nativeActive claiming the
-            // native engine owns playback (it blocks page sync).
-            SakinaState.isPlaying = false
-            SakinaState.nativeActive = false
-            updateTrackNavigationCommands()
-            SakinaState.updatedAt = Date().timeIntervalSince1970
-            notifyChanged()
+            handleLoadFailure()
             return
         }
-        configureSession(); configureRemote(); configureSessionObservers()
-        if player == nil || (player?.currentItem?.asset as? AVURLAsset)?.url != url {
+        if player == nil || (player?.currentItem?.asset as? AVURLAsset)?.url != url
+            || player?.currentItem?.status == .failed {
             loadAndPlay(); return
         }
-        player?.play()
-        SakinaState.isPlaying = true
+        guard let player, configureSession() else {
+            handleLoadFailure(); return
+        }
+        configureRemote(); configureSessionObservers()
+        beginPlaybackRequest(track)
+        player.play()
+        reconcilePlayback()
+        pendingWarmRetry = Task { @MainActor [weak self, weak player] in
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+            catch { return }
+            guard let self, let player, self.player === player,
+                  self.wantsPlayback, !Task.isCancelled,
+                  (player.currentItem?.asset as? AVURLAsset)?.url == url,
+                  player.timeControlStatus == .paused else { return }
+            // A paused retained item can need one new play request after
+            // the app wakes. Do not force playback through buffering,
+            // retry indefinitely, or restart a user-paused track.
+            guard self.configureSession() else { self.handleLoadFailure(); return }
+            player.play()
+            self.reconcilePlayback()
+        }
+    }
+
+    @MainActor
+    private func beginPlaybackRequest(_ track: SakinaTrack) {
+        pendingWarmRetry?.cancel(); pendingWarmRetry = nil
+        wantsPlayback = true
         SakinaState.nativeActive = true
+        SakinaState.isPlaying = false
+        SakinaState.playbackPending = true
         SakinaState.updatedAt = Date().timeIntervalSince1970
-        startSleepCountdown()
+        pauseSleepCountdown()
         updateNowPlaying(track)
         notifyChanged()
     }
 
     @MainActor
+    private func reconcilePlayback() {
+        guard SakinaState.nativeActive, let player else { return }
+        let playing = wantsPlayback && player.timeControlStatus == .playing
+        let pending = wantsPlayback && !playing
+        let wasPlaying = SakinaState.isPlaying
+        guard wasPlaying != playing || SakinaState.playbackPending != pending else { return }
+        if wasPlaying || playing, let pos = player.currentItem?.currentTime().seconds,
+           pos.isFinite { SakinaState.position = pos }
+        SakinaState.isPlaying = playing
+        SakinaState.playbackPending = pending
+        SakinaState.updatedAt = Date().timeIntervalSince1970
+        if playing {
+            pendingWarmRetry?.cancel(); pendingWarmRetry = nil
+            startSleepCountdown()
+        } else { pauseSleepCountdown() }
+        if let track = SakinaState.current { updateNowPlaying(track) }
+        notifyChanged()
+        SakinaWidgetKinds.reloadPlayer()
+    }
+
+    @MainActor
     private func pause() {
         pauseSleepCountdown()
+        pendingWarmRetry?.cancel(); pendingWarmRetry = nil
+        wantsPlayback = false
+        SakinaState.playbackPending = false
         resumeAfterInterruption = false
         if let t = player?.currentTime().seconds, t.isFinite { SakinaState.position = t }
         player?.pause()
@@ -1082,11 +1134,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             SakinaState.updatedAt = Date().timeIntervalSince1970
             if let player {
                 player.seek(to: .zero)
-                player.play()
-                SakinaState.isPlaying = true
-                SakinaState.nativeActive = true
-                startSleepCountdown()
-                if let track = SakinaState.current { updateNowPlaying(track) }
+                play()
             } else {
                 loadAndPlay() // sets playing state + now-playing itself
             }
@@ -1104,6 +1152,10 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     @MainActor
     private func handleLoadFailure() {
         pauseSleepCountdown()
+        pendingWarmRetry?.cancel(); pendingWarmRetry = nil
+        wantsPlayback = false
+        player?.pause()
+        SakinaState.playbackPending = false
         SakinaState.isPlaying = false
         SakinaState.nativeActive = false
         SakinaState.updatedAt = Date().timeIntervalSince1970
@@ -1119,23 +1171,29 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             handleLoadFailure()
             return
         }
-        configureSession(); configureRemote(); configureSessionObservers()
+        guard configureSession() else { handleLoadFailure(); return }
+        configureRemote(); configureSessionObservers()
         let item = AVPlayerItem(url: url)
+        beginPlaybackRequest(track)
         if let player { player.replaceCurrentItem(with: item) }
-        else { player = AVPlayer(playerItem: item) }
+        else {
+            let created = AVPlayer(playerItem: item)
+            player = created
+            playbackStatusObservation = created.observe(\.timeControlStatus, options: [.new]) {
+                [weak self] _, _ in
+                Task { @MainActor in self?.reconcilePlayback() }
+            }
+        }
         player?.automaticallyWaitsToMinimizeStalling = true
         for observer in [endObserver, stallObserver, failObserver] {
             if let observer { NotificationCenter.default.removeObserver(observer) }
         }
-        // Stall (network): keep the user's playing intent, nudge the
-        // player once; automaticallyWaitsToMinimizeStalling does the rest.
+        // Buffering keeps the user's intent but freezes progress.
         stallObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemPlaybackStalled, object: item,
             queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard SakinaState.isPlaying else { return }
-                self?.player?.play()
-                self?.notifyChanged()
+                self?.reconcilePlayback()
             }
         }
         // Hard failure mid-playback: stop claiming "playing" and
@@ -1186,16 +1244,19 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         }
         let pos = SakinaState.position
         if pos > 1 {
-            player?.seek(to: CMTime(seconds: pos, preferredTimescale: 600))
+            player?.seek(to: CMTime(seconds: pos, preferredTimescale: 600)) { [weak self, weak item] completed in
+                Task { @MainActor in
+                    guard let self, let item, self.player?.currentItem === item,
+                          self.wantsPlayback, completed else { return }
+                    self.player?.play()
+                    self.reconcilePlayback()
+                }
+            }
+        } else {
+            player?.play()
+            reconcilePlayback()
         }
-        player?.play()
-        SakinaState.isPlaying = true
-        SakinaState.nativeActive = true
-        SakinaState.updatedAt = Date().timeIntervalSince1970
-        startSleepCountdown()
-        updateNowPlaying(track)
         startTimeObserver()
-        notifyChanged()
     }
 
     /// Keep the stored spot fresh while playing, but at 15s — not
@@ -1215,10 +1276,17 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         }
     }
 
-    private func configureSession() {
-        let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playback, mode: .default)
-        try? s.setActive(true)
+    @MainActor
+    private func configureSession() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            return true
+        } catch {
+            NSLog("[Sakina] playback session activation failed: %@", error.localizedDescription)
+            return false
+        }
     }
 
     @MainActor
@@ -1427,6 +1495,12 @@ enum SakinaNotify {
     /// in the page (localStorage + a web Notification that can only fire
     /// while the page is open — and WKWebView has no Notification API),
     /// so it never reached the native scheduler and never fired.
+    // 0 is off; otherwise one explicit delay applies to enabled adhans.
+    static var iqamaMinutes: Int {
+        get { min(60, max(0, d.integer(forKey: "iqama-minutes"))) }
+        set { d.set(min(60, max(0, newValue)), forKey: "iqama-minutes"); d.synchronize() }
+    }
+
     static let prePrayerChoices = [0, 5, 10, 15, 30]
     static var prePrayerMinutes: Int {
         get {
@@ -2044,6 +2118,7 @@ enum PrayerScheduler {
         var extraPrayerEvents: Int // nearest events of the next day
         var taskDays: Int         // full days of task reminders
         var extraTaskEvents: Int  // nearest events of the next day
+        var iqamaSlots: Int = 0   // spare only; never displaces existing alerts
         var prayerHorizon: Int { prayerDays + (extraPrayerEvents > 0 ? 1 : 0) }
     }
     static func notificationBudget() -> NotificationBudget {
@@ -2087,6 +2162,7 @@ enum PrayerScheduler {
             budget.extraTaskEvents = min(remaining, tasksPerDay)
             remaining -= budget.extraTaskEvents
         }
+        budget.iqamaSlots = remaining
         return budget
     }
 
@@ -2123,6 +2199,7 @@ enum PrayerScheduler {
             let prayerContext = PrayerContext.current
             let prayerNow = Date()
             let prayerToday = prayerContext.civilDate(prayerNow)
+            let iqamaMinutes = SakinaNotify.adhanMaster ? SakinaNotify.iqamaMinutes : 0
             let previousContextKey = SakinaShared.sharedPrayerDefaults?
                 .string(forKey: "prayer-schedule-context-v3")
                 ?? SakinaShared.defaults
@@ -2177,6 +2254,21 @@ enum PrayerScheduler {
             // tasks and prayer days shrink together when many custom
             // adhkar are enabled, instead of iOS dropping the tail.
             let budget = notificationBudget()
+            let oldIqama = pending.filter { $0.identifier.hasPrefix(iqamaPrefix) }
+            let keepIqama = Set(oldIqama.filter { req in
+                guard !prayerChanged, iqamaMinutes > 0,
+                      let key = req.content.userInfo["iqamaPrayer"] as? String,
+                      SakinaNotify.rawAdhanOn(key),
+                      req.content.userInfo["iqamaMinutes"] as? Int == iqamaMinutes else { return false }
+                return true
+            }.sorted {
+                let a = ($0.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() ?? .distantFuture
+                let b = ($1.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() ?? .distantFuture
+                return a < b
+            }.prefix(budget.iqamaSlots).map(\.identifier))
+            // Free excess iqama slots before writing the existing schedules.
+            center.removePendingNotificationRequests(withIdentifiers: oldIqama
+                .filter { !keepIqama.contains($0.identifier) }.map(\.identifier))
             scheduleTodayTasks(center, days: budget.taskDays,
                                extraEvents: budget.extraTaskEvents)
             // Salawat: a repeating UNTimeInterval trigger restarts its
@@ -2222,7 +2314,7 @@ enum PrayerScheduler {
                   budget.prayerHorizon > 0 else {
                 center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                     $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
-                } + ["adhan-horizon-warning"])
+                } + ["adhan-horizon-warning"] + oldIqama.map(\.identifier))
                 done()
                 return
             }
@@ -2274,13 +2366,28 @@ enum PrayerScheduler {
             // silent generic fallback to another muezzin.
             let adhanSound = SakinaNotify.adhanSoundNameIfBundled
             let finishLock = NSLock()
-            var remaining = horizon
+            // A late Isha followed by a user delay can cross midnight.
+            // Read the previous date only while such an alert could be due.
+            let startOfToday = prayerContext.calendar.startOfDay(for: prayerNow)
+            let checkYesterday = iqamaMinutes > 0 && budget.iqamaSlots > 0
+                && prayerNow.timeIntervalSince(startOfToday) < TimeInterval(iqamaMinutes * 60)
+            let firstOffset = checkYesterday ? -1 : 0
+            var remaining = horizon - firstOffset
+            var iqamaDrafts: [UNNotificationRequest] = []
+            var iqamaRefreshedDays = Set<String>()
             func fetchDone() {
                 finishLock.lock(); remaining -= 1
-                let last = remaining == 0; finishLock.unlock()
-                if last { done() }
+                let last = remaining == 0
+                let drafts = last ? iqamaDrafts : []
+                let days = last ? iqamaRefreshedDays : []
+                finishLock.unlock()
+                if last {
+                    finishIqama(center, minutes: iqamaMinutes, context: prayerContext,
+                        budget: budget.iqamaSlots, old: prayerChanged ? [] : oldIqama,
+                        fresh: drafts, refreshedDays: days, done: done)
+                }
             }
-            for dayOffset in 0..<horizon {
+            for dayOffset in firstOffset..<horizon {
                 guard let date = prayerContext.calendar.date(
                     byAdding: .day, value: dayOffset, to: prayerNow)
                 else { fetchDone(); continue }
@@ -2291,6 +2398,19 @@ enum PrayerScheduler {
                     // owns the new times; never write the old ones.
                     guard PrayerContext.current == prayerContext,
                           let timings else { return }
+                    if iqamaMinutes > 0, budget.iqamaSlots > 0 {
+                        let drafts = SakinaNotify.prayers.compactMap { key, _ -> UNNotificationRequest? in
+                            guard SakinaNotify.rawAdhanOn(key), let t = timings[key],
+                                  let at = prayerContext.prayerTime(t, day: date) else { return nil }
+                            return makeIqama(key: key, day: dateKey, adhanAt: at,
+                                             minutes: iqamaMinutes, context: prayerContext)
+                        }
+                        finishLock.lock()
+                        iqamaRefreshedDays.insert(dateKey)
+                        iqamaDrafts.append(contentsOf: drafts)
+                        finishLock.unlock()
+                    }
+                    if dayOffset < 0 { return } // yesterday is for iqama only
                     // Replace this date's requests (new dated ids and
                     // any legacy offset ids for the same slot).
                     center.removePendingNotificationRequests(withIdentifiers:
@@ -2361,6 +2481,84 @@ enum PrayerScheduler {
                 }
             }
             // done() fires from fetchDone() once all fetches landed.
+        }
+    }
+
+    private static let iqamaPrefix = "iqama-"
+
+    private static func makeIqama(key: String, day: String, adhanAt: Date,
+                                 minutes: Int, context: PrayerContext) -> UNNotificationRequest? {
+        let fire = adhanAt.addingTimeInterval(TimeInterval(minutes * 60))
+        guard fire > Date() else { return nil }
+        let content = UNMutableNotificationContent()
+        content.title = "الإقامة"
+        content.body = "قوموا إلى صلاتكم أثابكم الله"
+        content.userInfo = ["iqamaPrayer": key, "iqamaDate": day,
+                            "iqamaMinutes": minutes, "iqamaContext": context.key]
+        applyAudible(content, soundName: "iqama-chime.caf")
+        // An absolute offset from the adhan, even when the selected
+        // prayer timezone repeats a wall-clock hour at the DST change.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0) ?? context.calendar.timeZone
+        var components = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fire)
+        components.timeZone = utc.timeZone
+        return UNNotificationRequest(identifier: "\(iqamaPrefix)\(key)-\(day)", content: content,
+            trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
+    }
+
+    private static func finishIqama(_ center: UNUserNotificationCenter, minutes: Int,
+                                    context: PrayerContext, budget: Int,
+                                    old: [UNNotificationRequest], fresh: [UNNotificationRequest],
+                                    refreshedDays: Set<String>, done: @escaping () -> Void) {
+        guard minutes > 0, budget > 0 else { done(); return }
+        center.getPendingNotificationRequests { pending in
+            guard PrayerContext.current == context, SakinaNotify.adhanMaster,
+                  SakinaNotify.iqamaMinutes == minutes else { done(); return }
+            let nonIqama = pending.filter { !$0.identifier.hasPrefix(iqamaPrefix) }
+            // The static budget already reserves test/horizon slots.
+            // Also respect actually pending requests, even if an older
+            // build or unexpected test populated more than planned.
+            let limit = min(budget, max(0, 64 - nonIqama.count))
+            let now = Date()
+            func fire(_ request: UNNotificationRequest) -> Date? {
+                (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+            }
+            func valid(_ request: UNNotificationRequest) -> Bool {
+                let info = request.content.userInfo
+                guard let key = info["iqamaPrayer"] as? String,
+                      SakinaNotify.rawAdhanOn(key),
+                      info["iqamaMinutes"] as? Int == minutes,
+                      info["iqamaContext"] as? String == context.key,
+                      let at = fire(request) else { return false }
+                return at > now
+            }
+            // Keep an unchanged future request when the timing fetch
+            // for its date failed. Replace only days actually refreshed.
+            var candidates = [String: UNNotificationRequest]()
+            for req in old where valid(req) {
+                let day = req.content.userInfo["iqamaDate"] as? String ?? ""
+                if !refreshedDays.contains(day) { candidates[req.identifier] = req }
+            }
+            for req in fresh where valid(req) { candidates[req.identifier] = req }
+            let selected = candidates.values.sorted {
+                let a = fire($0) ?? .distantFuture, b = fire($1) ?? .distantFuture
+                return a == b ? $0.identifier < $1.identifier : a < b
+            }.prefix(limit)
+            let wanted = Set(selected.map(\.identifier))
+            center.removePendingNotificationRequests(withIdentifiers: pending
+                .filter { $0.identifier.hasPrefix(iqamaPrefix) && !wanted.contains($0.identifier) }
+                .map(\.identifier))
+            let writes = DispatchGroup()
+            let freshIDs = Set(fresh.map(\.identifier))
+            let existingIDs = Set(pending.map(\.identifier))
+            for req in selected where freshIDs.contains(req.identifier) || !existingIDs.contains(req.identifier) {
+                writes.enter()
+                center.add(req) { error in
+                    if let error { NSLog("[Sakina] iqama scheduling failed: %@", error.localizedDescription) }
+                    writes.leave()
+                }
+            }
+            writes.notify(queue: .main, execute: done)
         }
     }
 

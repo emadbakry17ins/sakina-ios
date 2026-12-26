@@ -282,13 +282,6 @@ private struct SakinaSystemVolume: UIViewRepresentable {
     func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
-private struct SplashLogoFramePreferenceKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        value = nextValue()
-    }
-}
-
 struct ContentView: View {
     // Widget action waiting to run in the page: resume / playpause / next /
     // prev / shuffle / repeat / prayer / adhan (sakina://<action>).
@@ -299,13 +292,13 @@ struct ContentView: View {
     // progress + stability — never by a fixed timer. It only leaves
     // when the page reports ready, or switches to a retry state if
     // the load fails / exceeds the emergency limit.
-    enum SplashPhase: Equatable { case loading, failed, dismissing, done }
+    enum SplashPhase: Equatable { case loading, failed, quieting, revealing, done }
     @State private var splashPhase: SplashPhase = .loading
     @State private var loadProgress: Double = 0.02
     @State private var reloadToken = 0
-    @State private var homeLogoTargetFrame: CGRect?
-    @State private var splashLogoFrame: CGRect = .zero
-    private let splashExitDuration: Double = 0.42
+    private let splashForegroundDuration: Double = 0.16
+    private let splashBackdropDuration: Double = 0.20
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         ZStack {
@@ -319,19 +312,32 @@ struct ContentView: View {
                     // Monotonic: estimatedProgress can dip on redirects.
                     loadProgress = max(loadProgress, min(value, 0.97))
                 },
-                onReady: { targetFrame in
+                onReady: {
                     guard splashPhase == .loading || splashPhase == .failed else {
                         return
                     }
                     loadProgress = 1
-                    homeLogoTargetFrame = targetFrame
-                    withAnimation(.easeInOut(duration: splashExitDuration)) {
-                        splashPhase = .dismissing
+                    if reduceMotion {
+                        splashPhase = .done
+                        return
+                    }
+                    // Fade the only native logo on solid ivory first.
+                    // Then uncover the already-painted web page; no
+                    // simultaneous logos, scaling, or positional jump.
+                    withAnimation(.easeOut(duration: splashForegroundDuration)) {
+                        splashPhase = .quieting
                     }
                     DispatchQueue.main.asyncAfter(
-                        deadline: .now() + splashExitDuration) {
-                        guard self.splashPhase == .dismissing else { return }
-                        self.splashPhase = .done
+                        deadline: .now() + splashForegroundDuration) {
+                        guard splashPhase == .quieting else { return }
+                        withAnimation(.easeOut(duration: splashBackdropDuration)) {
+                            splashPhase = .revealing
+                        }
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + splashBackdropDuration) {
+                            guard splashPhase == .revealing else { return }
+                            splashPhase = .done
+                        }
                     }
                 },
                 onFail: {
@@ -389,16 +395,16 @@ struct ContentView: View {
             }
         if splashPhase != .done {
             splashView
-                .opacity(splashPhase == .dismissing ? 0 : 1)
-                .animation(.easeInOut(duration: splashExitDuration),
-                           value: splashPhase)
+                .opacity(splashPhase == .revealing ? 0 : 1)
                 .task(id: reloadToken) {
                     // Emergency limit only: if the page is still not
                     // ready after 30s, stop pretending and offer a
                     // retry instead of hiding the splash onto a
                     // half-loaded page.
                     try? await Task.sleep(nanoseconds: 30_000_000_000)
-                    if splashPhase == .loading { splashPhase = .failed }
+                    if !Task.isCancelled && splashPhase == .loading {
+                        splashPhase = .failed
+                    }
                 }
         }
         }
@@ -413,21 +419,6 @@ struct ContentView: View {
 
     private var splashView: some View {
         GeometryReader { geo in
-            let globalFrame = geo.frame(in: .global)
-            let targetFrame = homeLogoTargetFrame.map { frame in
-                CGRect(x: frame.minX - globalFrame.minX,
-                       y: frame.minY - globalFrame.minY,
-                       width: frame.width, height: frame.height)
-            }
-            let canPositionLogo = splashPhase == .dismissing
-                && targetFrame != nil && !splashLogoFrame.isEmpty
-            let logoOffset = targetFrame.map { frame in
-                CGSize(width: frame.midX - splashLogoFrame.midX,
-                       height: frame.midY - splashLogoFrame.midY)
-            } ?? .zero
-            let logoScale = targetFrame.map {
-                $0.width / max(splashLogoFrame.width, 1)
-            } ?? 1
             ZStack {
                 // Matches LaunchBackground (the icon's ivory), so the
                 // system launch screen and this view are seamless —
@@ -443,18 +434,6 @@ struct ContentView: View {
                         .scaledToFit()
                         .frame(width: min(geo.size.width * 0.78, 340),
                                height: min(geo.size.width * 0.78, 340))
-                        .background {
-                            GeometryReader { imageGeo in
-                                Color.clear.preference(
-                                    key: SplashLogoFramePreferenceKey.self,
-                                    value: imageGeo.frame(
-                                        in: .named("splashOverlay")))
-                            }
-                        }
-                        .scaleEffect(canPositionLogo ? logoScale : 1)
-                        .offset(canPositionLogo ? logoOffset : .zero)
-                        .animation(.easeInOut(duration: splashExitDuration),
-                                   value: splashPhase)
                         .accessibilityLabel("سَكِينَة")
                     Text("إِلَّا مَنْ أَتَى اللَّهَ بِقَلْبٍ سَلِيمٍ")
                         .font(.title3.weight(.semibold))
@@ -488,14 +467,8 @@ struct ContentView: View {
                     Spacer().frame(height: geo.size.height * 0.08)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity((splashPhase == .quieting || splashPhase == .revealing) ? 0 : 1)
             }
-            .coordinateSpace(name: "splashOverlay")
-        }
-        .onPreferenceChange(SplashLogoFramePreferenceKey.self) { frame in
-            guard frame != .zero,
-                  splashPhase != .dismissing, splashPhase != .done,
-                  frame != splashLogoFrame else { return }
-            splashLogoFrame = frame
         }
     }
 }
@@ -506,11 +479,14 @@ struct WebView: UIViewRepresentable {
     var reloadToken: Int = 0
     var onShowSystemVolume: () -> Void = {}
     var onProgress: (Double) -> Void = { _ in }
-    var onReady: (CGRect?) -> Void = { _ in }
+    var onReady: () -> Void = {}
     var onFail: () -> Void = {}
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        // The first-party shell may use its service worker for warm-cache
+        // cold launches. System Google auth stays outside this web view.
+        cfg.limitsNavigationsToAppBoundDomains = true
         cfg.allowsInlineMediaPlayback = true
         cfg.userContentController.add(context.coordinator, name: "sakinaNative")
         // Capability marker the page reads before first paint to pick
@@ -520,12 +496,13 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
             forMainFrameOnly: true))
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.userContentController.addUserScript(InlineSystemVolume.capability)
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = context.coordinator
@@ -545,6 +522,7 @@ struct WebView: UIViewRepresentable {
                 // Splash/offline retry: fresh load of the home page.
                 context.coordinator.resetForReload()
                 UIApplication.shared.isIdleTimerDisabled = false
+                context.coordinator.inlineSystemVolume.hide()
                 uiView.stopLoading()
                 uiView.load(URLRequest(url: url))
             }
@@ -555,6 +533,7 @@ struct WebView: UIViewRepresentable {
         // View gone => wake lock gone, always.
         UIApplication.shared.isIdleTimerDisabled = false
         coordinator.stopObservingProgress()
+        coordinator.inlineSystemVolume.hide()
         coordinator.cancelWakeLock()
         coordinator.stopPreview()
         uiView.stopLoading()
@@ -943,6 +922,12 @@ struct WebView: UIViewRepresentable {
             case "stopPreview":
                 stopPreview()
                 return
+            case "inlineSystemVolumeFrame":
+                // Layout only. System output changes from real UIKit touches.
+                guard Self.isOfficialPage(message.frameInfo.request.url),
+                      let source = message.webView, source === webView else { return }
+                inlineSystemVolume.update(b, in: source)
+                return
             case "openSystemVolume":
                 DispatchQueue.main.async { [weak self] in self?.parent.onShowSystemVolume() }
                 return
@@ -1293,6 +1278,7 @@ struct WebView: UIViewRepresentable {
 
         var parent: WebView
         weak var webView: WKWebView?
+        let inlineSystemVolume = InlineSystemVolume()
         var pageLoaded = false
         var lastReloadToken = 0
         /// Offline/splash retry: the next load must re-report
@@ -1304,6 +1290,7 @@ struct WebView: UIViewRepresentable {
         }
         private var progressObservation: NSKeyValueObservation?
         private var readyReported = false
+        private var readinessNavigation = 0
         func observeProgress(of wv: WKWebView) {
             progressObservation = wv.observe(\.estimatedProgress,
                                              options: [.new]) { [weak self] _, change in
@@ -1501,6 +1488,7 @@ struct WebView: UIViewRepresentable {
                 "customAdhkar": SakinaNotify.customAdhkarJSON,
                 "adhkarSchedule": SakinaNotify.adhkarScheduleJSON,
                 "prePrayerMinutes": SakinaNotify.prePrayerMinutes,
+                "iqamaMinutes": SakinaNotify.iqamaMinutes,
                 "todayTasksReminders": SakinaNotify.todayTasksReminders,
                 "groupDiagnostics": SakinaShared.groupDiagnostics,
                 "prayerMethod": SakinaLocation.prayerMethod,
@@ -1538,17 +1526,32 @@ struct WebView: UIViewRepresentable {
                         ? "ok" : "soundOff"
                 default: enriched["notifyStatus"] = "notDetermined"
                 }
-                DispatchQueue.main.async {
-                    // A slower earlier push must not overwrite a newer one.
-                    guard let self,
-                          generation == self.nativeStateGeneration else { return }
-                    let json = (try? JSONSerialization.data(
-                        withJSONObject: enriched, options: [.sortedKeys]))
-                        .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    if json == self.lastNativeStateJSON { return }
-                    self.lastNativeStateJSON = json
-                    self.callOfficialPage("__sakinaNativeState",
-                                          value: enriched)
+                UNUserNotificationCenter.current().getPendingNotificationRequests { pending in
+                    var snapshot = enriched
+                    let minutes = snapshot["iqamaMinutes"] as? Int ?? 0
+                    let prayerContext = PrayerContext.current
+                    let context = prayerContext.key
+                    snapshot["iqamaZone"] = prayerContext.calendar.timeZone.identifier
+                    snapshot["iqamaNext"] = pending.compactMap { req -> Date? in
+                        guard minutes > 0, SakinaNotify.adhanMaster,
+                              req.identifier.hasPrefix("iqama-"),
+                              req.content.userInfo["iqamaMinutes"] as? Int == minutes,
+                              req.content.userInfo["iqamaContext"] as? String == context,
+                              let key = req.content.userInfo["iqamaPrayer"] as? String,
+                              SakinaNotify.rawAdhanOn(key) else { return nil }
+                        return (req.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+                    }.filter { $0 > Date() }.min()?.timeIntervalSince1970 ?? 0
+                    DispatchQueue.main.async {
+                        // A slower earlier push must not overwrite a newer one.
+                        guard let self,
+                              generation == self.nativeStateGeneration else { return }
+                        let json = (try? JSONSerialization.data(
+                            withJSONObject: snapshot, options: [.sortedKeys]))
+                            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                        if json == self.lastNativeStateJSON { return }
+                        self.lastNativeStateJSON = json
+                        self.callOfficialPage("__sakinaNativeState", value: snapshot)
+                    }
                 }
             }
         }
@@ -1798,6 +1801,35 @@ struct WebView: UIViewRepresentable {
                     needsAuthorization = true
                 }
                 SakinaNotify.salawatInterval = v
+            case "iqamaMinutes":
+                guard let value = BridgeInput.double(value, in: 0...60),
+                      value.rounded(.towardZero) == value else {
+                    sendSettingError(requestId: requestId, key: key,
+                                     error: "invalid-delay")
+                    return
+                }
+                let minutes = Int(value), previous = SakinaNotify.iqamaMinutes
+                SakinaNotify.iqamaMinutes = minutes
+                sendSettingAck(requestId: requestId, key: key, value: minutes)
+                guard minutes != previous else { pushNativeState(); return }
+                // Clear only stale iqama requests, never adhan/pre-prayer.
+                let center = UNUserNotificationCenter.current()
+                center.getPendingNotificationRequests { [weak self] requests in
+                    let wanted = SakinaNotify.iqamaMinutes
+                    center.removePendingNotificationRequests(withIdentifiers: requests
+                        .filter { $0.identifier.hasPrefix("iqama-") &&
+                            ($0.content.userInfo["iqamaMinutes"] as? Int != wanted || wanted == 0) }
+                        .map(\.identifier))
+                    let reschedule = {
+                        PrayerScheduler.scheduleAllKeepingCategories { [weak self] in
+                            self?.pushNativeState()
+                        }
+                    }
+                    if previous == 0, minutes > 0, wanted > 0 {
+                        PrayerScheduler.requestAuthorization { _ in reschedule() }
+                    } else { reschedule() }
+                }
+                return
             case "prePrayerMinutes":
                 guard let v = BridgeInput.int(value, in: 0...30),
                       SakinaNotify.prePrayerChoices.contains(v)
@@ -1965,12 +1997,19 @@ struct WebView: UIViewRepresentable {
                     return
                 }
             }
+            let updateIqamaStatus = SakinaNotify.iqamaMinutes > 0
+                && (key == "adhanMaster" || key.hasPrefix("adhan-"))
+            let finished: (() -> Void)? = updateIqamaStatus
+                ? { [weak self] in
+                    guard let self else { return }
+                    self.pushNativeState()
+                } : nil
             if needsAuthorization {
                 PrayerScheduler.requestAuthorization { _ in
-                    PrayerScheduler.scheduleAllKeepingCategories()
+                    PrayerScheduler.scheduleAllKeepingCategories(completion: finished)
                 }
             } else {
-                PrayerScheduler.scheduleAllKeepingCategories()
+                PrayerScheduler.scheduleAllKeepingCategories(completion: finished)
             }
             SakinaWidgetKinds.reloadPrayer()
             if key == "todayTasksReminders" || key == "smartWird"
@@ -2000,6 +2039,7 @@ struct WebView: UIViewRepresentable {
                 "position": SakinaState.livePosition,
                 "duration": SakinaState.duration,
                 "playing": SakinaState.isPlaying,
+                "pending": SakinaState.playbackPending,
                 "nativeActive": SakinaState.nativeActive,
                 "repeatOne": SakinaState.repeatOne,
                 "updatedAt": SakinaState.updatedAt,
@@ -2067,12 +2107,6 @@ struct WebView: UIViewRepresentable {
             url.scheme == "https"
                 && url.host == "alsakina.neocities.org"
         }
-        static func isAuthURL(_ url: URL) -> Bool {
-            guard url.scheme == "https", let host = url.host
-            else { return false }
-            return host == "accounts.google.com"
-                || host.hasSuffix(".supabase.co")
-        }
         private func openExternally(_ url: URL) {
             UIApplication.shared.open(url)
         }
@@ -2115,9 +2149,9 @@ struct WebView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if Self.isSiteURL(url) || Self.isAuthURL(url) {
+            if Self.isSiteURL(url) {
                 if navigationAction.targetFrame == nil {
-                    // target=_blank to our own site/auth: load here.
+                    // First-party target=_blank stays in this view.
                     webView.load(navigationAction.request)
                     decisionHandler(.cancel)
                 } else {
@@ -2148,6 +2182,20 @@ struct WebView: UIViewRepresentable {
             }
             decisionHandler(.allow)
         }
+        func webView(_ webView: WKWebView,
+                     requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                     initiatedByFrame frame: WKFrameInfo,
+                     type: WKMediaCaptureType,
+                     decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+            // No automatic grant. The installed app may prompt only for
+            // microphone capture from the foreground first-party frame.
+            let mayAsk = type == .microphone && frame.isMainFrame
+                && origin.host == "alsakina.neocities.org"
+                && Self.isOfficialPage(frame.request.url)
+                && Self.isOfficialPage(webView.url)
+                && UIApplication.shared.applicationState == .active
+            decisionHandler(mayAsk ? .prompt : .deny)
+        }
         /// window.open: same policy as target=_blank, never a
         /// second unmanaged web view.
         func webView(_ webView: WKWebView,
@@ -2155,7 +2203,7 @@ struct WebView: UIViewRepresentable {
                      for navigationAction: WKNavigationAction,
                      windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let url = navigationAction.request.url {
-                if Self.isSiteURL(url) || Self.isAuthURL(url) {
+                if Self.isSiteURL(url) {
                     webView.load(navigationAction.request)
                 } else if url.scheme == "https" || url.scheme == "http"
                     || ["tel", "mailto", "sms"].contains(url.scheme ?? "") {
@@ -2177,121 +2225,89 @@ struct WebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView,
                      didStartProvisionalNavigation navigation: WKNavigation!) {
+            inlineSystemVolume.hide()
             // A new navigation (reload / leaving reading) drops any
             // wake lock the previous page held.
             cancelWakeLock()
-            if !readyReported { parent.onProgress(0.05) }
+            if !readyReported {
+                readinessNavigation += 1
+                parent.onProgress(0.05)
+            }
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript("window.__sakinaRelayoutSystemVolume?.()")
             pageLoaded = true
             cancelWakeLock()
             pushNativeState()
             pushPlaybackState()
             if parent.pendingAction != nil { performWhenReady() }
-            if !readyReported { checkPageStable(webView, attempt: 0) }
-        }
-        private func readHomeLogoTarget(
-            _ webView: WKWebView,
-            completion: @escaping (CGRect?) -> Void) {
-            webView.callAsyncJavaScript(
-                """
-                (() => {
-                  const header = document.querySelector(
-                    'body[data-view=home] header');
-                  if (!header) return null;
-                  const h = header.getBoundingClientRect();
-                  const p = getComputedStyle(header, '::before');
-                  const pseudoWidth = parseFloat(p.width);
-                  const pseudoHeight = parseFloat(p.height);
-                  const rem = parseFloat(getComputedStyle(
-                    document.documentElement).fontSize) || 16;
-                  const width = Math.min(window.innerWidth * 0.94, 31 * rem);
-                  const height = width * 978 / 900;
-                  const x = h.x + (pseudoWidth - width) / 2;
-                  const y = h.y + (pseudoHeight - height) * 0.43;
-                  if (![x, y, width, height, window.innerWidth,
-                        window.innerHeight].every(Number.isFinite)) return null;
-                  return {x, y, width, height,
-                    viewportWidth: window.innerWidth,
-                    viewportHeight: window.innerHeight};
-                })()
-                """,
-                arguments: [:], in: nil, in: .page,
-                completionHandler: { [weak webView] result in
-                    guard let webView else { completion(nil); return }
-                    DispatchQueue.main.async {
-                        guard case .success(let value) = result,
-                              let rect = value as? [String: Any],
-                              let x = (rect["x"] as? NSNumber)?.doubleValue,
-                              let y = (rect["y"] as? NSNumber)?.doubleValue,
-                              let width = (rect["width"] as? NSNumber)?.doubleValue,
-                              let height = (rect["height"] as? NSNumber)?.doubleValue,
-                              let viewportWidth =
-                                (rect["viewportWidth"] as? NSNumber)?.doubleValue,
-                              let viewportHeight =
-                                (rect["viewportHeight"] as? NSNumber)?.doubleValue,
-                              viewportWidth > 0, viewportHeight > 0,
-                              webView.bounds.width > 0,
-                              webView.bounds.height > 0 else {
-                            completion(nil)
-                            return
-                        }
-                        let scaleX = webView.bounds.width
-                            / CGFloat(viewportWidth)
-                        let scaleY = webView.bounds.height
-                            / CGFloat(viewportHeight)
-                        let viewportRect = CGRect(
-                            x: CGFloat(x) * scaleX,
-                            y: CGFloat(y) * scaleY,
-                            width: CGFloat(width) * scaleX,
-                            height: CGFloat(height) * scaleY)
-                        completion(webView.convert(viewportRect, to: nil))
-                    }
-                })
+            if !readyReported {
+                checkPageStable(webView, attempt: 0,
+                                navigation: readinessNavigation,
+                                reloadToken: parent.reloadToken)
+            }
         }
 
-        /// Splash readiness = load finished AND the page has painted
-        /// real content (two animation frames with a non-empty body),
-        /// not merely didFinish. Retries briefly while the SPA boots;
-        /// the splash's own 30s emergency limit covers a page that
-        /// never stabilises.
-        private func checkPageStable(_ webView: WKWebView, attempt: Int) {
+        /// A loaded HTML document can still be deliberately hidden by
+        /// Sakina's web boot gate. Wait for a rendered view and, on Home,
+        /// the hero image. Keep the existing bounded offline/retry path.
+        private func checkPageStable(_ webView: WKWebView, attempt: Int,
+                                     navigation: Int, reloadToken: Int) {
+            guard !readyReported, readinessNavigation == navigation,
+                  parent.reloadToken == reloadToken else { return }
             parent.onProgress(0.95)
             webView.callAsyncJavaScript(
-                """
+                #"""
                 await new Promise(r => requestAnimationFrame(
                     () => requestAnimationFrame(r)));
-                return document.readyState === 'complete' &&
-                    !!document.body &&
-                    document.body.childElementCount > 0 &&
-                    (document.body.innerText || '').trim().length > 0;
-                """,
-                arguments: [:], in: nil, in: .page,
-                completionHandler: { [weak self] (result: Result<Any, Error>) in
-                guard let self, !self.readyReported else { return }
-                switch result {
-                case .success(let value) where (value as? Bool) == true:
-                    self.readyReported = true
-                    let readyReloadToken = self.parent.reloadToken
-                    self.readHomeLogoTarget(webView) { [weak self] frame in
-                        guard let self,
-                              self.parent.reloadToken == readyReloadToken,
-                              self.readyReported else { return }
-                        self.parent.onReady(frame)
-                    }
-                default:
-                    if attempt < 20 {
+                const root = document.documentElement;
+                const body = document.body;
+                if (document.readyState !== 'complete' || !body ||
+                    root.classList.contains('sakina-booting') ||
+                    getComputedStyle(body).visibility !== 'visible' ||
+                    !(body.innerText || '').trim()) return false;
+                if (body.dataset.view !== 'home') return true;
+                const header = body.querySelector('header');
+                if (!header || header.getBoundingClientRect().height < 1) return false;
+                const icon = getComputedStyle(header, '::before').backgroundImage
+                    .match(/url\(["']?([^"')]*logo-hero\.png(?:\?[^"')]*)?)/i);
+                if (!icon || !icon[1]) return true;
+                const url = new URL(icon[1], document.baseURI).href;
+                let probe = window.__sakinaNativeLaunchHero;
+                if (!probe || probe.src !== url) {
+                    const image = new Image();
+                    probe = {src: url, ready: false};
+                    window.__sakinaNativeLaunchHero = probe;
+                    image.src = url;
+                    image.decode().then(() => { probe.ready = true; }, () => {});
+                }
+                // Optional artwork must not lock out an otherwise visible
+                // and usable offline page when its asset cannot be read.
+                return probe.ready || allowArtworkFallback;
+                """#,
+                arguments: ["allowArtworkFallback": attempt >= 8],
+                in: nil, in: .page,
+                completionHandler: { [weak self, weak webView] (result: Result<Any, Error>) in
+                    guard let self, let webView, !self.readyReported,
+                          self.readinessNavigation == navigation,
+                          self.parent.reloadToken == reloadToken else { return }
+                    if case .success(let value) = result,
+                       (value as? Bool) == true {
+                        self.readyReported = true
+                        self.parent.onReady()
+                    } else if attempt < 20 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            [weak self] in
-                            guard let self, let wv = self.webView else { return }
-                            self.checkPageStable(wv, attempt: attempt + 1)
+                            [weak self, weak webView] in
+                            guard let self, let webView else { return }
+                            self.checkPageStable(webView, attempt: attempt + 1,
+                                                 navigation: navigation,
+                                                 reloadToken: reloadToken)
                         }
                     }
-                    // Past ~8s of instability we leave it to the
-                    // splash emergency limit + retry, rather than
-                    // revealing a half-booted page.
-                }
                 })
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            inlineSystemVolume.hide()
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                      withError error: Error) {

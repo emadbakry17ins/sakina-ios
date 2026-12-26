@@ -24,14 +24,16 @@ targets:
         CFBundleDisplayName: سَكِيْنَةْ
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: "تستخدم سكينة الميكروفون فقط لما تبدأ جلسة التسميع بصوتك."
+        NSSpeechRecognitionUsageDescription: "تستخدم سكينة التعرّف على الكلام لمقارنة تلاوتك بالآيات عند بدء التسميع الصوتي."
+        WKAppBoundDomains:
+          - alsakina.neocities.org
         NSLocationWhenInUseUsageDescription: "تستخدم سكينة موقعك أثناء استخدام التطبيق فقط لحساب مواقيت الصلاة والأذان بدقة في مدينتك."
         CFBundleURLTypes:
           - CFBundleURLName: org.neocities.alsakina.sakina
             CFBundleURLSchemes: [sakina]
         UILaunchScreen:
           UIColorName: LaunchBackground
-          UIImageName: SplashLogo
-          UIImageRespectsSafeAreaInsets: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -41,8 +43,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
-        MARKETING_VERSION: "1.3.3"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "1.3.4"
+        CURRENT_PROJECT_VERSION: "14"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
   SakinaWidget:
@@ -66,6 +68,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina.widget
-        MARKETING_VERSION: "1.3.3"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "1.3.4"
+        CURRENT_PROJECT_VERSION: "14"
         TARGETED_DEVICE_FAMILY: "1"

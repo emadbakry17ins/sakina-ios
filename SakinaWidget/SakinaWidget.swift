@@ -43,6 +43,8 @@ struct PrayerEntry: TimelineEntry {
     var position: Double = 0
     var duration: Double = 0
     var isPlaying: Bool = false
+    var playbackPending: Bool = false
+    var transportActive: Bool { isPlaying || playbackPending }
     var repeatOne: Bool = false
     // Notification settings snapshot
     var adhanOn: [String: Bool] = [:]
@@ -61,6 +63,7 @@ private func snapshot(into entry: inout PrayerEntry) {
         entry.reciter = track.reciter.isEmpty ? "سكينة" : track.reciter
     }
     entry.isPlaying = SakinaState.isPlaying
+    entry.playbackPending = SakinaState.playbackPending
     entry.repeatOne = SakinaState.repeatOne
     entry.duration = SakinaState.cleanSeconds(SakinaState.duration)
     entry.position = SakinaState.livePosition
@@ -523,7 +526,7 @@ private struct Transport: View {
             TransportButton(action: "prev", systemImage: "backward.end.fill",
                             diameter: sideDiameter)
             TransportButton(action: "playpause",
-                            systemImage: entry.isPlaying ? "pause.fill" : "play.fill",
+                            systemImage: entry.transportActive ? "pause.fill" : "play.fill",
                             diameter: playDiameter, prominent: true)
             TransportButton(action: "next", systemImage: "forward.end.fill",
                             diameter: sideDiameter)
@@ -798,7 +801,7 @@ struct ResumeView: View {
                         ProgressBlock(entry: entry)
                     }
                     TransportButton(action: "resume",
-                                    systemImage: entry.isPlaying ? "pause.fill" : "play.fill",
+                                    systemImage: entry.transportActive ? "pause.fill" : "play.fill",
                                     diameter: 50, prominent: true)
                 }
             }
@@ -930,10 +933,10 @@ struct MediaPlayerView: View {
         Group {
             switch family {
             case .accessoryInline:
-                Text("\(entry.isPlaying ? "⏸" : "▶") \(entry.trackTitle)")
+                Text("\(entry.transportActive ? "⏸" : "▶") \(entry.trackTitle)")
             case .accessoryCircular:
                 VStack(spacing: 0) {
-                    Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: entry.transportActive ? "pause.fill" : "play.fill")
                         .font(.headline)
                     Text("سكينة").font(.caption2).bold()
                 }.widgetAccentable()
@@ -945,7 +948,7 @@ struct MediaPlayerView: View {
                         Text(entry.reciter).font(.caption).lineLimit(1)
                     }
                     Spacer()
-                    Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: entry.transportActive ? "pause.fill" : "play.fill")
                 }.widgetAccentable()
             case .systemSmall:
                 ZStack {

@@ -33,15 +33,20 @@ workflows:
             test -s "$APP/adhan-$voice.caf" || { printf 'Missing bundled voice: %s\n' "$voice" >&2; exit 1; }
           done
           test -s "$APP/adhan.caf"
+          test -s "$APP/iqama-chime.caf"
+          /usr/bin/afinfo "$APP/iqama-chime.caf"
           test -s "$APP/PrivacyInfo.xcprivacy"
           test -s "$WIDGET/PrivacyInfo.xcprivacy"
           plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$2/Info.plist"; }
           test "$(plist CFBundleIdentifier "$APP")" = org.neocities.alsakina.sakina
           test "$(plist CFBundleIdentifier "$WIDGET")" = org.neocities.alsakina.sakina.widget
+          test "$(plist WKAppBoundDomains:0 "$APP")" = alsakina.neocities.org
+          test -n "$(plist NSMicrophoneUsageDescription "$APP")"
+          test -n "$(plist NSSpeechRecognitionUsageDescription "$APP")"
           VERSION=$(plist CFBundleShortVersionString "$APP")
           BUILD=$(plist CFBundleVersion "$APP")
-          test "$VERSION" = 1.3.3
-          test "$BUILD" = 13
+          test "$VERSION" = 1.3.4
+          test "$BUILD" = 14
           test "$(plist CFBundleShortVersionString "$WIDGET")" = "$VERSION"
           test "$(plist CFBundleVersion "$WIDGET")" = "$BUILD"
 
