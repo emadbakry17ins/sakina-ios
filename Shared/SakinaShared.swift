@@ -647,9 +647,9 @@ struct PrayerContext: Codable, Equatable {
         return (context, stamp.isFinite ? stamp : 0)
     }
     /// The explicit stored context (shared suite, then dual
-    /// defaults, then the pasteboard sync channel), newest stamp
+    /// defaults), newest stamp
     /// wins; ties keep that order. Nil only when nothing was ever
-    /// stored, or a newer clear() arrived over the pasteboard.
+    /// stored.
     static var explicit: (context: PrayerContext, updatedAt: Double)? {
         var candidates: [(PrayerContext, Double, Int)] = []
         if let s = stored(in: SakinaShared.sharedPrayerDefaults) {
@@ -657,8 +657,7 @@ struct PrayerContext: Codable, Equatable {
         }
         // Dual defaults: suite + this process's standard defaults.
         // In the app that is the app's own store; in the widget it
-        // is the extension's, which only the pasteboard merge and
-        // its own writes can fill — hence the channel below.
+        // is the extension's private fallback when the App Group is absent.
         if let data = SakinaShared.defaults
             .data(forKey: "prayer-context-v3"),
            let decoded = try? JSONDecoder()
@@ -668,18 +667,10 @@ struct PrayerContext: Codable, Equatable {
                 .double(forKey: "prayer-context-updatedAt")
             candidates.append((context, stamp.isFinite ? stamp : 0, 1))
         }
-        var clearedAt: Double = 0
-        if let env = SakinaPasteboardSync.read() {
-            if let context = validated(env.context) {
-                candidates.append((context, env.contextUpdatedAt, 2))
-            } else {
-                clearedAt = env.contextUpdatedAt
-            }
-        }
         let best = candidates.sorted {
             $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2
         }.first
-        guard let best, best.1 >= clearedAt else { return nil }
+        guard let best else { return nil }
         return (best.0, best.1)
     }
     /// Context built from the saved native location fix (loc-*),
@@ -769,9 +760,6 @@ struct PrayerContext: Codable, Equatable {
         SakinaShared.defaults.set(stamp,
                                   forKey: "prayer-context-updatedAt")
         SakinaShared.defaults.synchronize()
-        SakinaPasteboardSync.publish(tasks: SakinaTodayTasks.load(),
-                                     context: value,
-                                     contextUpdatedAt: stamp)
         return true
     }
     static func clear() {
@@ -784,12 +772,6 @@ struct PrayerContext: Codable, Equatable {
         SakinaShared.defaults.removeObject(
             forKey: "prayer-context-updatedAt")
         SakinaShared.defaults.synchronize()
-        // Publish the clear with a fresh stamp so a widget holding
-        // the old context in its own defaults drops it too; its
-        // chain then falls to loc-*/Rafha like everywhere else.
-        SakinaPasteboardSync.publish(
-            tasks: SakinaTodayTasks.load(), context: nil,
-            contextUpdatedAt: Date().timeIntervalSince1970 * 1000)
     }
     var calendar: Calendar {
         var c = Calendar(identifier: .gregorian)
@@ -830,118 +812,15 @@ struct PrayerContext: Codable, Equatable {
     }
 }
 
-/// Alternate app<->widget sync channel for when the App Group does
-/// not open (AltStore signing, 1.2.6): a named UIPasteboard private
-/// to Sakina carrying today's-tasks state + the prayer context.
-/// The app publishes on every pushNativeState, every tasks save
-/// (page sync, notification «تم», widget task button) and every
-/// context update/clear; the widget reads it in its timelines and
-/// merges by updatedAt, newest wins. Every publish also merges
-/// field-wise against the existing envelope, so a stale writer can
-/// never overwrite a newer tasks state or context.
-///
-/// Honest limits: a named pasteboard is system-wide storage — any
-/// app that knew the exact name could read it (tasks checks + the
-/// prayer city/coords), and iOS may refuse pasteboard access from
-/// the widget extension on some versions. Both are why this is a
-/// fallback channel only: the App Group / dual defaults remain the
-/// primary store, and if the channel fails everything keeps
-/// working from those exactly as before.
-enum SakinaPasteboardSync {
-    static let pasteboardName = UIPasteboard.Name(
-        rawValue: "org.neocities.alsakina.sakina.sync.v1")
-    static let dataType = "org.neocities.alsakina.sakina.sync"
-    struct Envelope: Codable {
-        var version: Int = 1
-        /// Envelope write time, ms since epoch.
-        var updatedAt: Double
-        var tasks: SakinaTodayTasks
-        var context: PrayerContext?
-        /// When `context` was stored/cleared, ms since epoch.
-        var contextUpdatedAt: Double
-    }
-    private static let lock = NSLock()
-    private static var cached: Envelope?
-    private static var cachedAt = Date.distantPast
-    private static var lastPublished: Envelope?
 
-    /// Read the channel (2s in-process cache: PrayerContext.current
-    /// and tasks load() consult it often). Nil = channel empty or
-    /// unavailable; callers fall back to their existing storage.
-    static func read(force: Bool = false) -> Envelope? {
-        lock.lock()
-        if !force, Date().timeIntervalSince(cachedAt) < 2 {
-            let hit = cached; lock.unlock(); return hit
-        }
-        lock.unlock()
-        var envelope: Envelope?
-        if let board = UIPasteboard(name: pasteboardName, create: false),
-           let data = board.data(forPasteboardType: dataType),
-           data.count <= 65_536,
-           let decoded = try? JSONDecoder().decode(Envelope.self,
-                                                   from: data),
-           decoded.version == 1,
-           decoded.updatedAt.isFinite,
-           decoded.contextUpdatedAt.isFinite,
-           decoded.tasks.updatedAt.isFinite {
-            envelope = decoded
-            envelope?.tasks = decoded.tasks.sanitized()
-            envelope?.context = PrayerContext.validated(decoded.context)
-        }
-        lock.lock(); cached = envelope; cachedAt = Date(); lock.unlock()
-        return envelope
-    }
-
-    /// Publish tasks + context, merging against the existing
-    /// envelope so the newest field always survives. Identical
-    /// re-publishes (pushNativeState fires often) write nothing.
-    static func publish(tasks: SakinaTodayTasks,
-                        context: PrayerContext?,
-                        contextUpdatedAt: Double) {
-        var mergedTasks = tasks.sanitized()
-        var mergedContext = PrayerContext.validated(context)
-        var mergedContextAt = contextUpdatedAt
-        if let existing = read(force: true) {
-            if existing.tasks.date == mergedTasks.date,
-               existing.tasks.updatedAt > mergedTasks.updatedAt {
-                mergedTasks = existing.tasks
-            }
-            if existing.contextUpdatedAt > mergedContextAt {
-                mergedContext = existing.context
-                mergedContextAt = existing.contextUpdatedAt
-            }
-        }
-        // Skip only when the channel already holds exactly this;
-        // a per-process memory alone would never refill a channel
-        // that was cleared outside the app.
-        if let existing = read(force: true),
-           existing.tasks == mergedTasks,
-           existing.context == mergedContext,
-           existing.contextUpdatedAt == mergedContextAt {
-            lock.lock(); lastPublished = existing; lock.unlock()
-            return
-        }
-        let envelope = Envelope(
-            updatedAt: Date().timeIntervalSince1970 * 1000,
-            tasks: mergedTasks, context: mergedContext,
-            contextUpdatedAt: mergedContextAt)
-        guard let data = try? JSONEncoder().encode(envelope),
-              data.count <= 65_536,
-              let board = UIPasteboard(name: pasteboardName,
-                                       create: true)
-        else { return }
-        board.setData(data, forPasteboardType: dataType)
-        lock.lock()
-        cached = envelope; cachedAt = Date(); lastPublished = envelope
-        lock.unlock()
-    }
-
-    /// Publish whatever this process currently holds (app push).
-    static func publishCurrent() {
-        let current = PrayerContext.currentWithStamp
-        publish(tasks: SakinaTodayTasks.load(),
-                context: current.context,
-                contextUpdatedAt: current.updatedAt)
+/// Drops the retired named pasteboard without reading its contents.
+enum SakinaLegacyPasteboard {
+    static func removeOnUpgrade() {
+        let key = "sakina-legacy-pasteboard-removed-v1"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UIPasteboard.remove(withName: UIPasteboard.Name(
+            rawValue: "org.neocities.alsakina.sakina.sync.v1"))
+        UserDefaults.standard.set(true, forKey: key)
     }
 }
 
@@ -1831,18 +1710,6 @@ struct SakinaTodayTasks: Codable, Equatable {
            saved.date == wanted {
             local = saved.sanitized()
         }
-        // Pasteboard sync channel (1.2.6): a widget-button check
-        // made while the App Group was unreachable lands here.
-        // Newest updatedAt wins; the winner is persisted locally
-        // (without re-publishing) so later loads are stable even
-        // if the channel later fails. Channel failure = local.
-        if let remote = SakinaPasteboardSync.read()?.tasks,
-           remote.date == wanted,
-           remote.updatedAt > (local?.updatedAt ?? -1) {
-            let clean = remote.sanitized()
-            if wanted == dateKey() { clean.persist() }
-            return clean
-        }
         if let local { return local }
         // Legacy page sync "yyyy-MM-dd|key,key" from before this model.
         let parts = SakinaNotify.todayTasksDone.split(separator: "|", maxSplits: 1)
@@ -1875,19 +1742,8 @@ struct SakinaTodayTasks: Codable, Equatable {
         SakinaNotify.todayTasksDone = clean.date + "|" + clean.done.joined(separator: ",")
         SakinaShared.defaults.synchronize()
     }
-    /// Persist + publish to the pasteboard sync channel with the
-    /// current prayer context, so the widget timeline sees this
-    /// check (and the context) even with no working App Group.
-    /// Covers page sync, notification «تم» and the widget task
-    /// button, which all funnel through save().
-    func save() {
-        let clean = sanitized()
-        clean.persist()
-        let current = PrayerContext.currentWithStamp
-        SakinaPasteboardSync.publish(tasks: clean,
-                                     context: current.context,
-                                     contextUpdatedAt: current.updatedAt)
-    }
+    /// Save through the validated App Group and this process's local cache.
+    func save() { sanitized().persist() }
     private static func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }
 
     /// Toggle from the widget (works without opening the app).

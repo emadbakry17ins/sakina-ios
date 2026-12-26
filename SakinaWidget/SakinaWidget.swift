@@ -142,16 +142,9 @@ struct Provider: TimelineProvider {
         var artworkData: Data? = nil
 
         // Today AND tomorrow, through the scheduler's own fetch on
-        // the one PrayerContext the app/notifications use (same
-        // place, zone, method, school, same cache), never invented
-        // sample times. Since 1.2.6 `current` is never nil: with
-        // no working App Group it resolves via dual defaults /
-        // pasteboard sync / saved loc-* / the Rafha default, and
-        // this timeline fetches the times from the network itself.
-        // Tomorrow is what makes the midnight entry and tomorrow's
-        // Fajr real instead of today + 24h.
+        // the same PrayerContext as app/notifications through the App Group.
+        guard SakinaShared.hasSharedContainer else { completion([]); return }
         let now = Date()
-        _ = SakinaPasteboardSync.read(force: true)
         let context = PrayerContext.current
         let calendar = context.calendar
         let tomorrow = calendar.date(
@@ -1160,12 +1153,6 @@ struct TodayTasksEntry: TimelineEntry {
 
 struct TodayTasksProvider: TimelineProvider {
     private func entry(at date: Date) -> TodayTasksEntry {
-        // Read the pasteboard sync channel in the timeline (1.2.6)
-        // and merge by updatedAt inside load(for:): checks made in
-        // the app reach this widget even with no working App
-        // Group, and load(for:) returns a fresh day for tomorrow,
-        // so the midnight entry resets the checks by itself.
-        _ = SakinaPasteboardSync.read(force: true)
         let state = SakinaTodayTasks.load(for: date)
         return TodayTasksEntry(date: date, done: Set(state.done),
                                salawat: state.salawat)

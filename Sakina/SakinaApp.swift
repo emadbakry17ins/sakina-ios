@@ -4,6 +4,7 @@ import WebKit
 import UserNotifications
 import WidgetKit
 import AVFoundation
+import MediaPlayer
 import BackgroundTasks
 import AuthenticationServices
 
@@ -153,6 +154,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
         // adhan/salawat/test appeared to do nothing when the app was
         // open. willPresent below fixes that.
         UNUserNotificationCenter.current().delegate = self
+        SakinaLegacyPasteboard.removeOnUpgrade()
         // «تم» action on task/adhkar/adhan/salawat notifications.
         PrayerScheduler.registerCategoriesWithDhikr()
         // Background refresh must be registered before launch ends.
@@ -273,11 +275,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
     }
 }
 
+/// The system media slider controls the active output route for both
+/// WKWebView audio and native players. No programmatic system gain writes.
+private struct SakinaSystemVolume: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView { MPVolumeView(frame: .zero) }
+    func updateUIView(_ view: MPVolumeView, context: Context) {}
+}
+
 struct ContentView: View {
     // Widget action waiting to run in the page: resume / playpause / next /
     // prev / shuffle / repeat / prayer / adhan (sakina://<action>).
     @State private var pendingAction: String?
     @State private var showNotifySettings = false
+    @State private var showSystemVolume = false
     // Splash shows once per cold start, driven by real page load
     // progress + stability — never by a fixed timer. It only leaves
     // when the page reports ready, or switches to a retry state if
@@ -293,6 +303,7 @@ struct ContentView: View {
                     ?? URL(fileURLWithPath: "/"),
                 pendingAction: $pendingAction,
                 reloadToken: reloadToken,
+                onShowSystemVolume: { showSystemVolume = true },
                 onProgress: { value in
                     guard splashPhase == .loading else { return }
                     // Monotonic: estimatedProgress can dip on redirects.
@@ -348,6 +359,16 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showNotifySettings) { NotifySettingsView() }
+            .sheet(isPresented: $showSystemVolume) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("صوت الوسائط").font(.headline)
+                    SakinaSystemVolume().frame(height: 44)
+                        .accessibilityLabel("مستوى صوت الوسائط")
+                    Button("تم") { showSystemVolume = false }
+                }
+                .padding(24)
+                .presentationDetents([.height(190)])
+            }
         if splashPhase != .done {
             splashView
                 .transition(.opacity)
@@ -429,6 +450,7 @@ struct WebView: UIViewRepresentable {
     let url: URL
     @Binding var pendingAction: String?
     var reloadToken: Int = 0
+    var onShowSystemVolume: () -> Void = {}
     var onProgress: (Double) -> Void = { _ in }
     var onReady: () -> Void = {}
     var onFail: () -> Void = {}
@@ -444,7 +466,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -863,6 +885,12 @@ struct WebView: UIViewRepresentable {
                 previewAdhan(
                     voiceId: BridgeInput.string(b["voiceId"], max: 64),
                     requestId: validatedRequestId(b["requestId"]))
+                return
+            case "stopPreview":
+                stopPreview()
+                return
+            case "openSystemVolume":
+                DispatchQueue.main.async { [weak self] in self?.parent.onShowSystemVolume() }
                 return
             case "getPlaybackState":
                 pushPlaybackState(); return
@@ -1404,12 +1432,6 @@ struct WebView: UIViewRepresentable {
         func pushNativeState() {
             nativeStateGeneration += 1
             let generation = nativeStateGeneration
-            // Alternate sync channel (1.2.6): every push republishes
-            // tasks + prayer context to the named pasteboard, so
-            // the widget timeline merges the newest state even when
-            // the App Group does not open in its process. Identical
-            // re-publishes write nothing.
-            SakinaPasteboardSync.publishCurrent()
             let tasks = SakinaTodayTasks.load()
             var state: [String: Any] = [
                 "adhanMaster": SakinaNotify.adhanMaster,
@@ -1560,9 +1582,24 @@ struct WebView: UIViewRepresentable {
         // notification 5s out, which is a delivery test, not a
         // preview, and stacking taps queued notifications.
         private var previewPlayer: AVAudioPlayer?
+        private var previewRequestId: Any?
+        private var previewVoiceId: String?
         func stopPreview() {
-            previewPlayer?.stop()
+            guard let player = previewPlayer else { return }
             previewPlayer = nil
+            player.stop()
+            endPreview(status: "stopped")
+        }
+        private func endPreview(status: String) {
+            var message: [String: Any] = ["status": status, "voiceId": previewVoiceId ?? ""]
+            if let id = previewRequestId { message["requestId"] = id }
+            if status == "error" { message["error"] = "playback-failed" }
+            previewRequestId = nil
+            previewVoiceId = nil
+            callPageFunction("__sakinaPreviewResult", payload: message)
+            if !SakinaState.isPlaying {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
         }
         private func previewAdhan(voiceId: String?,
                                   requestId: Any?) {
@@ -1600,9 +1637,11 @@ struct WebView: UIViewRepresentable {
                 player.delegate = self
                 player.prepareToPlay()
                 previewPlayer = player
+                previewRequestId = requestId
+                previewVoiceId = voiceId
                 guard player.play() else {
                     previewPlayer = nil
-                    reply(status: "error", error: "playback-failed")
+                    endPreview(status: "error")
                     return
                 }
             } catch {
@@ -1614,17 +1653,15 @@ struct WebView: UIViewRepresentable {
         }
         func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer,
                                          successfully flag: Bool) {
-            if previewPlayer === player { previewPlayer = nil }
-            // Un-duck other audio, unless native recitation is
-            // live under this session.
-            if !SakinaState.isPlaying {
-                try? AVAudioSession.sharedInstance().setActive(
-                    false, options: [.notifyOthersOnDeactivation])
-            }
+            guard previewPlayer === player else { return }
+            previewPlayer = nil
+            endPreview(status: flag ? "ended" : "error")
         }
         func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer,
                                             error: Error?) {
-            if previewPlayer === player { previewPlayer = nil }
+            guard previewPlayer === player else { return }
+            previewPlayer = nil
+            endPreview(status: "error")
         }
 
         func applyNativeSetting(key: String, value: Any?,
