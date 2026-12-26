@@ -1,25 +1,70 @@
 workflows:
-  sakina-unsigned-ipa:
-    name: Sakina unsigned IPA
+  sakina-altstore:
+    name: Sakina iOS (AltStore)
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
-      xcode: latest
+      xcode: '26.0'
     scripts:
-      - name: Install XcodeGen
-        script: brew install xcodegen
-      - name: Generate Xcode project
-        script: xcodegen generate
-      - name: Build unsigned
+      - name: Build and verify the Sakina IPA
         script: |
-          set -e
-          xcodebuild -project Sakina.xcodeproj -scheme Sakina -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO -derivedDataPath build build
-      - name: Package IPA
-        script: |
-          set -e
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Sakina.app Payload/
-          zip -r sakina.ipa Payload
-          ls -lh sakina.ipa
+          #!/bin/bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          ROOT=$(mktemp -d)
+          trap 'rm -rf "$ROOT"' EXIT
+
+          /usr/bin/xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec project.yml
+          /usr/bin/xcodebuild -list -project Sakina.xcodeproj
+          /usr/bin/xcodebuild -project Sakina.xcodeproj -scheme Sakina \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath "$ROOT/DerivedData" build
+
+          mkdir -p "$ROOT/package/Payload"
+          APP="$ROOT/package/Payload/Sakina.app"
+          WIDGET="$APP/PlugIns/SakinaWidget.appex"
+          /usr/bin/ditto "$ROOT/DerivedData/Build/Products/Release-iphoneos/Sakina.app" "$APP"
+          test -x "$APP/Sakina"
+          test -x "$WIDGET/SakinaWidget"
+          for voice in makkah madinah aqsa azhar rifaat abdulbasit husary shuaisha mustafa afasy qatami dosari turkey; do
+            test -s "$APP/adhan-$voice.caf" || { printf 'Missing bundled voice: %s\n' "$voice" >&2; exit 1; }
+          done
+          test -s "$APP/adhan.caf"
+          test -s "$APP/PrivacyInfo.xcprivacy"
+          test -s "$WIDGET/PrivacyInfo.xcprivacy"
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$2/Info.plist"; }
+          test "$(plist CFBundleIdentifier "$APP")" = org.neocities.alsakina.sakina
+          test "$(plist CFBundleIdentifier "$WIDGET")" = org.neocities.alsakina.sakina.widget
+          VERSION=$(plist CFBundleShortVersionString "$APP")
+          BUILD=$(plist CFBundleVersion "$APP")
+          test "$VERSION" = 1.3.3
+          test "$BUILD" = 13
+          test "$(plist CFBundleShortVersionString "$WIDGET")" = "$VERSION"
+          test "$(plist CFBundleVersion "$WIDGET")" = "$BUILD"
+
+          GROUP=group.org.neocities.alsakina.sakina
+          ENT="$ROOT/AltStore.entitlements"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            "<plist version=\"1.0\"><dict><key>com.apple.security.application-groups</key><array><string>$GROUP</string></array></dict></plist>" > "$ENT"
+          /usr/bin/plutil -lint "$ENT"
+          # Ad hoc signatures retain the app group request. AltStore provisions and signs on install.
+          for bundle in "$WIDGET" "$APP"; do
+            /usr/bin/codesign --force --sign - --timestamp=none --generate-entitlement-der --entitlements "$ENT" "$bundle"
+            /usr/bin/codesign -d --entitlements - --xml "$bundle" > "$ROOT/signed.plist"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.application-groups:0' "$ROOT/signed.plist")" = "$GROUP"
+          done
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
+
+          mkdir -p "$CM_BUILD_DIR/out"
+          OUT="$CM_BUILD_DIR/out/Sakina-$VERSION-AltStore.ipa"
+          (cd "$ROOT/package" && /usr/bin/zip -q -r -y "$OUT" Payload)
+          /usr/bin/unzip -tq "$OUT"
+          /usr/bin/shasum -a 256 "$OUT" | awk '{print $1}' > "$OUT.sha256"
+          printf 'Verified Sakina %s (build %s) from commit %s\n' "$VERSION" "$BUILD" "$(git rev-parse HEAD)"
     artifacts:
-      - sakina.ipa
+      - out/*.ipa
+      - out/*.ipa.sha256
