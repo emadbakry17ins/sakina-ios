@@ -496,7 +496,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -1337,6 +1337,9 @@ struct WebView: UIViewRepresentable {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(appForegrounded),
                 name: UIApplication.didBecomeActiveNotification, object: nil)
+            NotificationCenter.default.addObserver(self,
+                selector: #selector(iqamaScheduleSettled),
+                name: PrayerScheduler.iqamaScheduleDidSettle, object: nil)
             // Wake lock must never outlive the foreground: reading
             // mode re-requests it when the page is visible again.
             for name in [UIApplication.didEnterBackgroundNotification,
@@ -1347,6 +1350,7 @@ struct WebView: UIViewRepresentable {
             }
         }
         @objc private func appBackgrounded() { cancelWakeLock() }
+        @objc private func iqamaScheduleSettled() { pushNativeState() }
         @objc private func playbackChanged() {
             DispatchQueue.main.async { [weak self] in self?.pushPlaybackState() }
         }
@@ -1470,10 +1474,15 @@ struct WebView: UIViewRepresentable {
         /// Full persisted native state for the in-page controls card.
         private var nativeStateGeneration = 0
         private var lastNativeStateJSON = ""
+        private var iqamaSaveGeneration = 0
+        private var iqamaRequestID = ""
+        private var iqamaScheduling = false
         func pushNativeState() {
             nativeStateGeneration += 1
             let generation = nativeStateGeneration
             let tasks = SakinaTodayTasks.load()
+            let iqamaSettings = SakinaNotify.iqamaSettings
+            let iqamaMinutes = SakinaNotify.activeIqamaMinutes()
             var state: [String: Any] = [
                 "adhanMaster": SakinaNotify.adhanMaster,
                 "adhanMuezzin": SakinaNotify.adhanMuezzin ?? "",
@@ -1488,7 +1497,10 @@ struct WebView: UIViewRepresentable {
                 "customAdhkar": SakinaNotify.customAdhkarJSON,
                 "adhkarSchedule": SakinaNotify.adhkarScheduleJSON,
                 "prePrayerMinutes": SakinaNotify.prePrayerMinutes,
-                "iqamaMinutes": SakinaNotify.iqamaMinutes,
+                "iqamaMinutes": iqamaSettings.compatibleScalar,
+                "iqamaSettings": iqamaSettings.payload,
+                "iqamaScheduling": iqamaScheduling,
+                "iqamaRequestId": iqamaRequestID,
                 "todayTasksReminders": SakinaNotify.todayTasksReminders,
                 "groupDiagnostics": SakinaShared.groupDiagnostics,
                 "prayerMethod": SakinaLocation.prayerMethod,
@@ -1528,19 +1540,13 @@ struct WebView: UIViewRepresentable {
                 }
                 UNUserNotificationCenter.current().getPendingNotificationRequests { pending in
                     var snapshot = enriched
-                    let minutes = snapshot["iqamaMinutes"] as? Int ?? 0
                     let prayerContext = PrayerContext.current
-                    let context = prayerContext.key
                     snapshot["iqamaZone"] = prayerContext.calendar.timeZone.identifier
-                    snapshot["iqamaNext"] = pending.compactMap { req -> Date? in
-                        guard minutes > 0, SakinaNotify.adhanMaster,
-                              req.identifier.hasPrefix("iqama-"),
-                              req.content.userInfo["iqamaMinutes"] as? Int == minutes,
-                              req.content.userInfo["iqamaContext"] as? String == context,
-                              let key = req.content.userInfo["iqamaPrayer"] as? String,
-                              SakinaNotify.rawAdhanOn(key) else { return nil }
-                        return (req.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
-                    }.filter { $0 > Date() }.min()?.timeIntervalSince1970 ?? 0
+                    let now = Date()
+                    snapshot["iqamaNext"] = pending.compactMap {
+                        PrayerScheduler.iqamaFire($0, minutes: iqamaMinutes,
+                                                  context: prayerContext)
+                    }.filter { $0 > now }.min()?.timeIntervalSince1970 ?? 0
                     DispatchQueue.main.async {
                         // A slower earlier push must not overwrite a newer one.
                         guard let self,
@@ -1721,6 +1727,41 @@ struct WebView: UIViewRepresentable {
             endPreview(status: "error")
         }
 
+        /// The web sends either Iqama key only on a deliberate Save.
+        /// Re-saving the same values is also a safe retry, useful after
+        /// missing timing data or a permission change in Settings.
+        private func saveIqama(_ value: SakinaIqamaSettings, key: String, requestId: Any?) {
+            SakinaNotify.iqamaSettings = value
+            let saved = SakinaNotify.iqamaSettings
+            if key == "iqamaSettings" {
+                sendSettingAck(requestId: requestId, key: key, value: saved.payload)
+            } else {
+                sendSettingAck(requestId: requestId, key: key, value: saved.compatibleScalar)
+            }
+            iqamaSaveGeneration += 1
+            iqamaRequestID = BridgeInput.string(requestId, max: 64) ?? ""
+            let generation = iqamaSaveGeneration
+            iqamaScheduling = saved.enabled && SakinaNotify.adhanMaster
+            pushNativeState()
+            let reschedule = { [weak self] in
+                PrayerScheduler.scheduleAllKeepingCategories { [weak self] in
+                    guard let self, self.iqamaSaveGeneration == generation else { return }
+                    self.iqamaScheduling = false
+                    self.pushNativeState()
+                }
+            }
+            guard iqamaScheduling else { reschedule(); return }
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                // Never reprompt an already answered permission. iOS Settings
+                // is the only route after denial. A cached or async page state
+                // cannot request permission when no enabled Iqama is left.
+                if settings.authorizationStatus == .notDetermined,
+                   !SakinaNotify.activeIqamaMinutes().isEmpty {
+                    PrayerScheduler.requestAuthorization { _ in reschedule() }
+                } else { reschedule() }
+            }
+        }
+
         func applyNativeSetting(key: String, value: Any?,
                                 requestId: Any? = nil) {
             // Permission is requested only when this call *changes* a
@@ -1801,34 +1842,21 @@ struct WebView: UIViewRepresentable {
                     needsAuthorization = true
                 }
                 SakinaNotify.salawatInterval = v
-            case "iqamaMinutes":
-                guard let value = BridgeInput.double(value, in: 0...60),
-                      value.rounded(.towardZero) == value else {
-                    sendSettingError(requestId: requestId, key: key,
-                                     error: "invalid-delay")
+            case "iqamaSettings":
+                guard let settings = SakinaIqamaSettings(payload: value) else {
+                    sendSettingError(requestId: requestId, key: key, error: "invalid-delay")
                     return
                 }
-                let minutes = Int(value), previous = SakinaNotify.iqamaMinutes
-                SakinaNotify.iqamaMinutes = minutes
-                sendSettingAck(requestId: requestId, key: key, value: minutes)
-                guard minutes != previous else { pushNativeState(); return }
-                // Clear only stale iqama requests, never adhan/pre-prayer.
-                let center = UNUserNotificationCenter.current()
-                center.getPendingNotificationRequests { [weak self] requests in
-                    let wanted = SakinaNotify.iqamaMinutes
-                    center.removePendingNotificationRequests(withIdentifiers: requests
-                        .filter { $0.identifier.hasPrefix("iqama-") &&
-                            ($0.content.userInfo["iqamaMinutes"] as? Int != wanted || wanted == 0) }
-                        .map(\.identifier))
-                    let reschedule = {
-                        PrayerScheduler.scheduleAllKeepingCategories { [weak self] in
-                            self?.pushNativeState()
-                        }
-                    }
-                    if previous == 0, minutes > 0, wanted > 0 {
-                        PrayerScheduler.requestAuthorization { _ in reschedule() }
-                    } else { reschedule() }
+                saveIqama(settings, key: key, requestId: requestId)
+                return
+            case "iqamaMinutes":
+                guard let value = BridgeInput.double(value, in: 0...60),
+                      value.rounded(.towardZero) == value,
+                      let settings = SakinaNotify.iqamaSettings.applyingLegacy(Int(value)) else {
+                    sendSettingError(requestId: requestId, key: key, error: "invalid-delay")
+                    return
                 }
+                saveIqama(settings, key: key, requestId: requestId)
                 return
             case "prePrayerMinutes":
                 guard let v = BridgeInput.int(value, in: 0...30),
@@ -1997,19 +2025,12 @@ struct WebView: UIViewRepresentable {
                     return
                 }
             }
-            let updateIqamaStatus = SakinaNotify.iqamaMinutes > 0
-                && (key == "adhanMaster" || key.hasPrefix("adhan-"))
-            let finished: (() -> Void)? = updateIqamaStatus
-                ? { [weak self] in
-                    guard let self else { return }
-                    self.pushNativeState()
-                } : nil
             if needsAuthorization {
                 PrayerScheduler.requestAuthorization { _ in
-                    PrayerScheduler.scheduleAllKeepingCategories(completion: finished)
+                    PrayerScheduler.scheduleAllKeepingCategories()
                 }
             } else {
-                PrayerScheduler.scheduleAllKeepingCategories(completion: finished)
+                PrayerScheduler.scheduleAllKeepingCategories()
             }
             SakinaWidgetKinds.reloadPrayer()
             if key == "todayTasksReminders" || key == "smartWird"
@@ -2269,6 +2290,32 @@ struct WebView: UIViewRepresentable {
                 if (body.dataset.view !== 'home') return true;
                 const header = body.querySelector('header');
                 if (!header || header.getBoundingClientRect().height < 1) return false;
+                // The hero can appear while the actual Home shell is
+                // still being assembled. Keep the cover up for the
+                // missing controls and a moving visual viewport.
+                const parts = [header, body.querySelector('#home-quran'),
+                    body.querySelector('#bottom-nav'),
+                    body.querySelector('#bottom-nav [data-nav="prayer"]'),
+                    body.querySelector('#sakina-theme-fab')];
+                const measure = () => {
+                    if (body.dataset.view !== 'home' || parts.some(el => !el?.isConnected)) return null;
+                    const rects = parts.map(el => el.getBoundingClientRect());
+                    if (rects.some(rect => rect.width < 1 || rect.height < 1)) return null;
+                    const vp = window.visualViewport;
+                    return [innerWidth, innerHeight, vp?.offsetTop ?? 0,
+                        vp?.offsetLeft ?? 0, vp?.width ?? innerWidth,
+                        vp?.height ?? innerHeight,
+                        ...rects.flatMap(r => [r.x, r.y, r.width, r.height])];
+                };
+                const first = measure();
+                if (!first && !allowArtworkFallback) return false;
+                if (first) {
+                    for (let i = 0; i < 3; i++) {
+                        await new Promise(resolve => requestAnimationFrame(resolve));
+                        const next = measure();
+                        if (!next || first.some((v, j) => Math.abs(v - next[j]) > 0.75)) return false;
+                    }
+                }
                 const icon = getComputedStyle(header, '::before').backgroundImage
                     .match(/url\(["']?([^"')]*logo-hero\.png(?:\?[^"')]*)?)/i);
                 if (!icon || !icon[1]) return true;

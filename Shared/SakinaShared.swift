@@ -287,7 +287,8 @@ final class SakinaDefaults: @unchecked Sendable {
         "adhkar-morning-hour", "adhkar-morning-minute",
         "adhkar-evening-hour", "adhkar-evening-minute",
         "loc-lat", "loc-lng", "loc-city", "loc-updatedAt", "loc-timezone",
-        "pre-prayer-minutes", "prayer-lat", "prayer-lng", "prayer-city",
+        "pre-prayer-minutes", "iqama-minutes", SakinaIqamaSettings.storageKey,
+        "prayer-lat", "prayer-lng", "prayer-city",
         "today-tasks-reminders", "today-tasks-done", "today-tasks-state",
         "smart-wird", "critical-alerts-enabled", "salawat-scheduled-audible", "custom-adhkar",
         "adhkar-schedule",
@@ -1490,17 +1491,29 @@ enum SakinaNotify {
         }
         return "adhan-\(v).caf"
     }
+    static var iqamaSettings: SakinaIqamaSettings {
+        get {
+            SakinaIqamaSettings(payload: d.dictionary(forKey: SakinaIqamaSettings.storageKey))
+                ?? .fromLegacy(d.integer(forKey: "iqama-minutes"))
+        }
+        set {
+            d.set(newValue.payload, forKey: SakinaIqamaSettings.storageKey)
+            // Mirror only representable values. A downgraded app must not
+            // silently substitute one wait for five intentionally different waits.
+            d.set(newValue.compatibleScalar, forKey: "iqama-minutes")
+        }
+    }
+
+    static func activeIqamaMinutes() -> [String: Int] {
+        iqamaSettings.activeMinutes(adhanMaster: adhanMaster,
+            prayers: Set(prayers.map(\.0).filter { rawAdhanOn($0) }))
+    }
+
     /// Pre-prayer reminder lead time in minutes; 0 = off. Same choices
     /// as the page's «تنبيه قبل الصلاة» select. This setting existed only
     /// in the page (localStorage + a web Notification that can only fire
     /// while the page is open — and WKWebView has no Notification API),
     /// so it never reached the native scheduler and never fired.
-    // 0 is off; otherwise one explicit delay applies to enabled adhans.
-    static var iqamaMinutes: Int {
-        get { min(60, max(0, d.integer(forKey: "iqama-minutes"))) }
-        set { d.set(min(60, max(0, newValue)), forKey: "iqama-minutes"); d.synchronize() }
-    }
-
     static let prePrayerChoices = [0, 5, 10, 15, 30]
     static var prePrayerMinutes: Int {
         get {
@@ -2050,6 +2063,7 @@ enum PrayerScheduler {
     // completion or await scheduleAllAndWait(); completions queued
     // during a run fire only after the coalesced rerun that reflects
     // the latest state, on the main queue.
+    static let iqamaScheduleDidSettle = Notification.Name("SakinaIqamaScheduleDidSettle")
     private static let gate = NSLock()
     private static var inFlight = false
     private static var rerunRequested = false
@@ -2088,6 +2102,9 @@ enum PrayerScheduler {
             gate.unlock()
             DispatchQueue.main.async {
                 for completion in completions { completion() }
+                if SakinaNotify.iqamaSettings.enabled {
+                    NotificationCenter.default.post(name: iqamaScheduleDidSettle, object: nil)
+                }
             }
         }
     }
@@ -2099,29 +2116,12 @@ enum PrayerScheduler {
     // added. Repeating triggers (adhkar/salawat/custom) count 1 each.
     // Worst case before this budget: adhan+pre-prayer 5d×10=50 +
     // adhkar 2 + salawat 1 + custom 20 + tasks 3d×3=9 = 82 > 64.
-    // Allocation: fixed repeating first (≤2+1+20=23), then day by day
-    // nearest-first — each day's adhan/pre-prayer before that day's
-    // tasks, nearer days before farther ones — with any leftover
-    // slots spent on the nearest events of the next prayer day, then
-    // the next task day. One slot is held back for a user-tapped test
-    // notification, so the total including a test stays ≤64.
-    // Worst case (20 custom, pre-prayer on): fixed 23, remaining
-    // 62−23=39 → 3 full days ×(10 prayer+3 tasks)=39 = 62 scheduled
-    // + 1 horizon warning + 1 test = 64. ✓
-    // No custom, pre-prayer on: fixed 3 → 5 prayer days (50) +
-    // 3 task days (9) = 62 total. Adhan-only, no custom: fixed 3 →
-    // 7 prayer days (35) + 3 task days (9) = 47 total.
-    // scheduleAll refills on launch/settings change/notification
-    // action, so a shortened horizon rolls forward instead of ending.
-    struct NotificationBudget {
-        var prayerDays: Int       // full days of adhan/pre-prayer
-        var extraPrayerEvents: Int // nearest events of the next day
-        var taskDays: Int         // full days of task reminders
-        var extraTaskEvents: Int  // nearest events of the next day
-        var iqamaSlots: Int = 0   // spare only; never displaces existing alerts
-        var prayerHorizon: Int { prayerDays + (extraPrayerEvents > 0 ? 1 : 0) }
-    }
-    static func notificationBudget() -> NotificationBudget {
+    // Fixed alerts are allocated first. The earliest full prayer days
+    // then include the enabled Adhan, early and Iqama alerts together.
+    // That prevents Iqama disappearing under a busy setup, at the cost
+    // of shortening the distant tail. One slot each is held for the
+    // horizon reminder and a user-tapped test.
+    static func notificationBudget(iqamaPerDay: Int) -> SakinaNotificationBudget {
         let enabledPrayers = SakinaNotify.prayers
             .filter { SakinaNotify.rawAdhanOn($0.0) }.count
         let preMinutes = SakinaNotify.prePrayerMinutes
@@ -2132,38 +2132,13 @@ enum PrayerScheduler {
         let sched = SakinaNotify.adhkarSchedule
         let fixed = ["morning", "evening"]
             .filter { SakinaNotify.adhkarOn($0) }.count
-            + (sched.salawat.enabled ? 0
-               : (SakinaNotify.salawatInterval > 0 ? 1 : 0))
-            + (sched.adhkar.enabled ? 0
-               : SakinaNotify.customAdhkar.filter(\.enabled).count)
+            // Count only alerts scheduleAll actually arms. Legacy
+            // custom dhikr intervals below are removed, not scheduled.
+            + (SakinaNotify.salawatInterval > 0 ? 1 : 0)
             + (sched.anyEnabled ? PrayerScheduler.scheduleSlots : 0)
-        var remaining = max(0, 62 - fixed) // 64 cap − test − horizon-warning slots
-        let basePrayerDays = preMinutes > 0 ? 5 : 7
-        let baseTaskDays = 3
-        var budget = NotificationBudget(prayerDays: 0, extraPrayerEvents: 0,
-                                        taskDays: 0, extraTaskEvents: 0)
-        for day in 0..<max(basePrayerDays, baseTaskDays) {
-            if day < basePrayerDays, prayerPerDay > 0,
-               budget.prayerDays == day, remaining >= prayerPerDay {
-                budget.prayerDays += 1
-                remaining -= prayerPerDay
-            }
-            if day < baseTaskDays, tasksPerDay > 0,
-               budget.taskDays == day, remaining >= tasksPerDay {
-                budget.taskDays += 1
-                remaining -= tasksPerDay
-            }
-        }
-        if budget.prayerDays < basePrayerDays, prayerPerDay > 0, remaining > 0 {
-            budget.extraPrayerEvents = min(remaining, prayerPerDay)
-            remaining -= budget.extraPrayerEvents
-        }
-        if budget.taskDays < baseTaskDays, tasksPerDay > 0, remaining > 0 {
-            budget.extraTaskEvents = min(remaining, tasksPerDay)
-            remaining -= budget.extraTaskEvents
-        }
-        budget.iqamaSlots = remaining
-        return budget
+        return .allocate(fixed: fixed, prayerPerDay: prayerPerDay,
+            taskPerDay: tasksPerDay, iqamaPerDay: iqamaPerDay,
+            basePrayerDays: preMinutes > 0 ? 5 : 7)
     }
 
     private static func scheduleAllNow(done: @escaping () -> Void) {
@@ -2199,7 +2174,8 @@ enum PrayerScheduler {
             let prayerContext = PrayerContext.current
             let prayerNow = Date()
             let prayerToday = prayerContext.civilDate(prayerNow)
-            let iqamaMinutes = SakinaNotify.adhanMaster ? SakinaNotify.iqamaMinutes : 0
+            let iqamaMinutes = SakinaNotify.activeIqamaMinutes()
+            let writes = DispatchGroup()
             let previousContextKey = SakinaShared.sharedPrayerDefaults?
                 .string(forKey: "prayer-schedule-context-v3")
                 ?? SakinaShared.defaults
@@ -2239,7 +2215,6 @@ enum PrayerScheduler {
             // adhkar-test the user had just asked for.
             center.removePendingNotificationRequests(
                 withIdentifiers: ["adhkar-morning", "adhkar-evening"])
-            scheduleAdhkar(center)
             let sched = SakinaNotify.adhkarSchedule
             // v235: schedule is the only timing reference; per-dhikr
             // interval requests are always removed, never re-armed.
@@ -2253,14 +2228,13 @@ enum PrayerScheduler {
             // One budget for the whole schedule (see notificationBudget):
             // tasks and prayer days shrink together when many custom
             // adhkar are enabled, instead of iOS dropping the tail.
-            let budget = notificationBudget()
+            let budget = notificationBudget(iqamaPerDay: iqamaMinutes.count)
             let oldIqama = pending.filter { $0.identifier.hasPrefix(iqamaPrefix) }
             let keepIqama = Set(oldIqama.filter { req in
-                guard !prayerChanged, iqamaMinutes > 0,
-                      let key = req.content.userInfo["iqamaPrayer"] as? String,
-                      SakinaNotify.rawAdhanOn(key),
-                      req.content.userInfo["iqamaMinutes"] as? Int == iqamaMinutes else { return false }
-                return true
+                guard !prayerChanged,
+                      let fire = iqamaFire(req, minutes: iqamaMinutes,
+                                           context: prayerContext) else { return false }
+                return fire > prayerNow
             }.sorted {
                 let a = ($0.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() ?? .distantFuture
                 let b = ($1.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() ?? .distantFuture
@@ -2269,42 +2243,45 @@ enum PrayerScheduler {
             // Free excess iqama slots before writing the existing schedules.
             center.removePendingNotificationRequests(withIdentifiers: oldIqama
                 .filter { !keepIqama.contains($0.identifier) }.map(\.identifier))
-            scheduleTodayTasks(center, days: budget.taskDays,
-                               extraEvents: budget.extraTaskEvents)
-            // Salawat: a repeating UNTimeInterval trigger restarts its
-            // countdown every time it is re-added. scheduleAll() runs on
-            // every launch and every settings change, so blindly
-            // replacing it meant the interval never elapsed. Keep the
-            // existing request untouched when it already matches the
-            // chosen interval; only replace on an actual change/off.
-            center.removePendingNotificationRequests(
-                withIdentifiers: ids.filter {
-                    $0.hasPrefix("salawat-sched-")
-                        || $0.hasPrefix("custom-dhikr-sched-") })
-            if sched.anyEnabled {
-                scheduleAdhkarSalawat(center)
-            }
-            // v235: no salawat interval fallback either.
-            let wanted = 0
-            let existing = pending.first { $0.identifier == "salawat-reminder" }
-            let existingInterval = (existing?.trigger
-                as? UNTimeIntervalNotificationTrigger)?.timeInterval
-            if wanted > 0, let existingInterval,
-               abs(existingInterval - TimeInterval(wanted * 60)) < 1,
-               SakinaShared.defaults.integer(forKey: "salawat-scheduled-voice") == SakinaNotify.salawatVoice,
-               SakinaShared.defaults.integer(forKey: "salawat-scheduled-audible") == 5 {
-                // Already counting down correctly — leave it alone.
-                // Backfill the anchor for schedules created by older
-                // versions so the card can show the next fire time.
-                if SakinaNotify.salawatAnchor == 0,
-                   let next = (existing?.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate() {
-                    SakinaNotify.salawatAnchor =
-                        next.timeIntervalSince1970 - existingInterval
-                }
-            } else {
+            func scheduleNonPrayer() {
+                scheduleAdhkar(center, writes: writes)
+                scheduleTodayTasks(center, days: budget.taskDays,
+                                   extraEvents: budget.extraTaskEvents, writes: writes)
+                // Salawat: a repeating UNTimeInterval trigger restarts its
+                // countdown every time it is re-added. scheduleAll() runs on
+                // every launch and every settings change, so blindly
+                // replacing it meant the interval never elapsed. Keep the
+                // existing request untouched when it already matches the
+                // chosen interval; only replace on an actual change/off.
                 center.removePendingNotificationRequests(
-                    withIdentifiers: ["salawat-reminder"])
-                scheduleSalawat(center)
+                    withIdentifiers: ids.filter {
+                        $0.hasPrefix("salawat-sched-")
+                            || $0.hasPrefix("custom-dhikr-sched-") })
+                if sched.anyEnabled {
+                    scheduleAdhkarSalawat(center, writes: writes)
+                }
+                // v235: no salawat interval fallback either.
+                let wanted = 0
+                let existing = pending.first { $0.identifier == "salawat-reminder" }
+                let existingInterval = (existing?.trigger
+                    as? UNTimeIntervalNotificationTrigger)?.timeInterval
+                if wanted > 0, let existingInterval,
+                   abs(existingInterval - TimeInterval(wanted * 60)) < 1,
+                   SakinaShared.defaults.integer(forKey: "salawat-scheduled-voice") == SakinaNotify.salawatVoice,
+                   SakinaShared.defaults.integer(forKey: "salawat-scheduled-audible") == 5 {
+                    // Already counting down correctly — leave it alone.
+                    // Backfill the anchor for schedules created by older
+                    // versions so the card can show the next fire time.
+                    if SakinaNotify.salawatAnchor == 0,
+                       let next = (existing?.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate() {
+                        SakinaNotify.salawatAnchor =
+                            next.timeIntervalSince1970 - existingInterval
+                    }
+                } else {
+                    center.removePendingNotificationRequests(
+                        withIdentifiers: ["salawat-reminder"])
+                    scheduleSalawat(center, writes: writes)
+                }
             }
             // Pre-prayer reminders are independent of the adhan master
             // switch (the user picked a lead time explicitly), but they
@@ -2315,11 +2292,10 @@ enum PrayerScheduler {
                 center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                     $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
                 } + ["adhan-horizon-warning"] + oldIqama.map(\.identifier))
-                done()
+                scheduleNonPrayer()
+                writes.notify(queue: .main, execute: done)
                 return
             }
-            scheduleHorizonWarning(center, context: prayerContext,
-                                   horizonDays: budget.prayerHorizon)
             // Adhan: only replace a day's notifications AFTER its timings
             // are in hand (network or cache). The old code deleted every
             // pending adhan first, so one failed fetch on app open silently
@@ -2334,8 +2310,7 @@ enum PrayerScheduler {
             let horizonEndKey = prayerContext.calendar.date(
                 byAdding: .day, value: horizon, to: prayerNow)
                 .map { prayerContext.civilDate($0) } ?? prayerToday
-            center.removePendingNotificationRequests(withIdentifiers:
-                ids.filter { id in
+            let prunedPrayerIDs = Set(ids.filter { id in
                     guard id.hasPrefix("prayer-"),
                           !id.hasSuffix("-test") else { return false }
                     let suffix = String(id.suffix(10))
@@ -2356,6 +2331,33 @@ enum PrayerScheduler {
                        !SakinaNotify.rawAdhanOn(key) { return true }
                     return false
                 })
+            center.removePendingNotificationRequests(withIdentifiers: Array(prunedPrayerIDs))
+            // A failed timings fetch is allowed to retain an existing
+            // partial day's alerts, but not more than that day's new
+            // budget. Otherwise that stale tail can starve the Iqama
+            // allocation even though earlier days were budgeted correctly.
+            if !prayerChanged, budget.extraPrayerEvents > 0,
+               let partialDay = prayerContext.calendar.date(byAdding: .day,
+                    value: budget.prayerDays, to: prayerNow) {
+                let dateKey = prayerContext.civilDate(partialDay)
+                let legacyOffset = String(budget.prayerDays)
+                let tail = pending.compactMap { req -> (String, Date)? in
+                    let id = req.identifier
+                    guard id.hasPrefix("prayer-"), !id.hasSuffix("-test"),
+                          !prunedPrayerIDs.contains(id),
+                          id.hasSuffix("-" + dateKey) || id.hasSuffix("-" + legacyOffset),
+                          let at = (req.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+                    else { return nil }
+                    return (id, at)
+                }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
+                center.removePendingNotificationRequests(withIdentifiers:
+                    tail.dropFirst(budget.extraPrayerEvents).map(\.0))
+            }
+            // Trim stale prayer slots before adding current alerts so
+            // a full old queue cannot eat their writes during an upgrade.
+            scheduleNonPrayer()
+            scheduleHorizonWarning(center, context: prayerContext,
+                                   horizonDays: budget.prayerHorizon, writes: writes)
             // Hold the scheduleAll gate until every fetch has landed;
             // releasing it early let a rerun interleave remove/add with
             // this run and delete or duplicate freshly added requests.
@@ -2369,8 +2371,9 @@ enum PrayerScheduler {
             // A late Isha followed by a user delay can cross midnight.
             // Read the previous date only while such an alert could be due.
             let startOfToday = prayerContext.calendar.startOfDay(for: prayerNow)
-            let checkYesterday = iqamaMinutes > 0 && budget.iqamaSlots > 0
-                && prayerNow.timeIntervalSince(startOfToday) < TimeInterval(iqamaMinutes * 60)
+            let longestIqamaWait = iqamaMinutes.values.max() ?? 0
+            let checkYesterday = longestIqamaWait > 0 && budget.iqamaSlots > 0
+                && prayerNow.timeIntervalSince(startOfToday) < TimeInterval(longestIqamaWait * 60)
             let firstOffset = checkYesterday ? -1 : 0
             var remaining = horizon - firstOffset
             var iqamaDrafts: [UNNotificationRequest] = []
@@ -2382,9 +2385,11 @@ enum PrayerScheduler {
                 let days = last ? iqamaRefreshedDays : []
                 finishLock.unlock()
                 if last {
-                    finishIqama(center, minutes: iqamaMinutes, context: prayerContext,
-                        budget: budget.iqamaSlots, old: prayerChanged ? [] : oldIqama,
-                        fresh: drafts, refreshedDays: days, done: done)
+                    writes.notify(queue: .main) {
+                        finishIqama(center, minutes: iqamaMinutes, context: prayerContext,
+                            budget: budget, old: prayerChanged ? [] : oldIqama,
+                            fresh: drafts, refreshedDays: days, done: done)
+                    }
                 }
             }
             for dayOffset in firstOffset..<horizon {
@@ -2398,12 +2403,17 @@ enum PrayerScheduler {
                     // owns the new times; never write the old ones.
                     guard PrayerContext.current == prayerContext,
                           let timings else { return }
-                    if iqamaMinutes > 0, budget.iqamaSlots > 0 {
-                        let drafts = SakinaNotify.prayers.compactMap { key, _ -> UNNotificationRequest? in
-                            guard SakinaNotify.rawAdhanOn(key), let t = timings[key],
+                    if !iqamaMinutes.isEmpty, budget.iqamaSlots > 0 {
+                        let fullDay = dayOffset < budget.prayerDays
+                        let prayers = iqamaMinutes.compactMap { key, minutes -> (String, Int, Date)? in
+                            guard let t = timings[key],
                                   let at = prayerContext.prayerTime(t, day: date) else { return nil }
-                            return makeIqama(key: key, day: dateKey, adhanAt: at,
-                                             minutes: iqamaMinutes, context: prayerContext)
+                            return (key, minutes, at)
+                        }.sorted { $0.2 == $1.2 ? $0.0 < $1.0 : $0.2 < $1.2 }
+                        let selected = fullDay ? prayers[...] : prayers.prefix(budget.extraIqamaPrayers)
+                        let drafts = selected.compactMap { key, minutes, at in
+                            makeIqama(key: key, day: dateKey, adhanAt: at,
+                                      minutes: minutes, context: prayerContext)
                         }
                         finishLock.lock()
                         iqamaRefreshedDays.insert(dateKey)
@@ -2476,7 +2486,7 @@ enum PrayerScheduler {
                         ? candidates.count : budget.extraPrayerEvents
                     for (_, request) in candidates
                         .sorted(by: { $0.0 < $1.0 }).prefix(limit) {
-                        center.add(request)
+                        addScheduled(request, to: center, writes: writes)
                     }
                 }
             }
@@ -2484,12 +2494,32 @@ enum PrayerScheduler {
         }
     }
 
+    private static func addScheduled(_ request: UNNotificationRequest,
+                                     to center: UNUserNotificationCenter,
+                                     writes: DispatchGroup) {
+        writes.enter()
+        center.add(request) { error in
+            if let error { NSLog("[Sakina] schedule %@ failed: %@", request.identifier, error.localizedDescription) }
+            writes.leave()
+        }
+    }
+
     private static let iqamaPrefix = "iqama-"
+
+    static func iqamaFire(_ request: UNNotificationRequest, minutes: [String: Int],
+                          context: PrayerContext) -> Date? {
+        let info = request.content.userInfo
+        guard request.identifier.hasPrefix(iqamaPrefix),
+              let key = info["iqamaPrayer"] as? String, let wait = minutes[key],
+              info["iqamaMinutes"] as? Int == wait,
+              info["iqamaContext"] as? String == context.key else { return nil }
+        return (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+    }
 
     private static func makeIqama(key: String, day: String, adhanAt: Date,
                                  minutes: Int, context: PrayerContext) -> UNNotificationRequest? {
-        let fire = adhanAt.addingTimeInterval(TimeInterval(minutes * 60))
-        guard fire > Date() else { return nil }
+        guard let fire = SakinaIqamaSettings.futureFire(adhanAt: adhanAt,
+            minutes: minutes, now: Date()) else { return nil }
         let content = UNMutableNotificationContent()
         content.title = "الإقامة"
         content.body = "قوموا إلى صلاتكم أثابكم الله"
@@ -2506,31 +2536,25 @@ enum PrayerScheduler {
             trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
     }
 
-    private static func finishIqama(_ center: UNUserNotificationCenter, minutes: Int,
-                                    context: PrayerContext, budget: Int,
+    private static func finishIqama(_ center: UNUserNotificationCenter,
+                                    minutes: [String: Int], context: PrayerContext,
+                                    budget: SakinaNotificationBudget,
                                     old: [UNNotificationRequest], fresh: [UNNotificationRequest],
                                     refreshedDays: Set<String>, done: @escaping () -> Void) {
-        guard minutes > 0, budget > 0 else { done(); return }
+        guard !minutes.isEmpty, budget.iqamaSlots > 0 else { done(); return }
         center.getPendingNotificationRequests { pending in
-            guard PrayerContext.current == context, SakinaNotify.adhanMaster,
-                  SakinaNotify.iqamaMinutes == minutes else { done(); return }
+            guard PrayerContext.current == context,
+                  SakinaNotify.activeIqamaMinutes() == minutes else { done(); return }
             let nonIqama = pending.filter { !$0.identifier.hasPrefix(iqamaPrefix) }
-            // The static budget already reserves test/horizon slots.
-            // Also respect actually pending requests, even if an older
-            // build or unexpected test populated more than planned.
-            let limit = min(budget, max(0, 64 - nonIqama.count))
+            // Unexpected pending requests (such as a manual test) also
+            // count against the actual iOS ceiling.
+            let limit = budget.actualIqamaLimit(nonIqamaCount: nonIqama.count)
             let now = Date()
             func fire(_ request: UNNotificationRequest) -> Date? {
-                (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+                iqamaFire(request, minutes: minutes, context: context)
             }
             func valid(_ request: UNNotificationRequest) -> Bool {
-                let info = request.content.userInfo
-                guard let key = info["iqamaPrayer"] as? String,
-                      SakinaNotify.rawAdhanOn(key),
-                      info["iqamaMinutes"] as? Int == minutes,
-                      info["iqamaContext"] as? String == context.key,
-                      let at = fire(request) else { return false }
-                return at > now
+                fire(request).map { $0 > now } ?? false
             }
             // Keep an unchanged future request when the timing fetch
             // for its date failed. Replace only days actually refreshed.
@@ -2552,11 +2576,7 @@ enum PrayerScheduler {
             let freshIDs = Set(fresh.map(\.identifier))
             let existingIDs = Set(pending.map(\.identifier))
             for req in selected where freshIDs.contains(req.identifier) || !existingIDs.contains(req.identifier) {
-                writes.enter()
-                center.add(req) { error in
-                    if let error { NSLog("[Sakina] iqama scheduling failed: %@", error.localizedDescription) }
-                    writes.leave()
-                }
+                addScheduled(req, to: center, writes: writes)
             }
             writes.notify(queue: .main, execute: done)
         }
@@ -2568,9 +2588,9 @@ enum PrayerScheduler {
     /// scheduled day, one plain notification asks the user to open
     /// it so the schedule renews — instead of the adhan silently
     /// stopping. Every scheduleAll run pushes it back out.
-    static func scheduleHorizonWarning(_ center: UNUserNotificationCenter,
+    private static func scheduleHorizonWarning(_ center: UNUserNotificationCenter,
                                        context: PrayerContext,
-                                       horizonDays: Int) {
+                                       horizonDays: Int, writes: DispatchGroup) {
         center.removePendingNotificationRequests(
             withIdentifiers: ["adhan-horizon-warning"])
         guard horizonDays >= 2,
@@ -2589,13 +2609,13 @@ enum PrayerScheduler {
         content.interruptionLevel = .active
         content.relevanceScore = 0.5
         content.sound = .default
-        center.add(UNNotificationRequest(
+        addScheduled(UNNotificationRequest(
             identifier: "adhan-horizon-warning", content: content,
             trigger: UNCalendarNotificationTrigger(
-                dateMatching: comps, repeats: false)))
+                dateMatching: comps, repeats: false)), to: center, writes: writes)
     }
 
-    static func scheduleAdhkar(_ center: UNUserNotificationCenter) {
+    private static func scheduleAdhkar(_ center: UNUserNotificationCenter, writes: DispatchGroup) {
         for (kind, title, body) in [
             ("morning", "أذكار الصباح", "ابدأ يومك بذكر الله\nفضلها: ﴿فَسُبْحَانَ اللَّهِ حِينَ تُمْسُونَ وَحِينَ تُصْبِحُونَ﴾ [الروم: ١٧]. تبدأ يومك بذكر الله وحفظه."),
             ("evening", "أذكار المساء", "اختم يومك بذكر الله\nفضلها: ﴿وَسَبِّحْ بِحَمْدِ رَبِّكَ قَبْلَ طُلُوعِ الشَّمْسِ وَقَبْلَ غُرُوبِهَا﴾ [طه: ١٣٠]. تختم يومك بذكر الله وطمأنينة القلب."),
@@ -2610,9 +2630,9 @@ enum PrayerScheduler {
             let time = SakinaNotify.adhkarTime(kind)
             var comps = DateComponents()
             comps.hour = time.hour; comps.minute = time.minute
-            center.add(UNNotificationRequest(
+            addScheduled(UNNotificationRequest(
                 identifier: "adhkar-\(kind)", content: content,
-                trigger: UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)))
+                trigger: UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)), to: center, writes: writes)
         }
     }
 
@@ -2620,10 +2640,10 @@ enum PrayerScheduler {
     /// adhan/pre-prayer/adhkar/salawat-interval: listening goal,
     /// mushaf wird, salawat goal. `days` full days plus the nearest
     /// `extraEvents` of the following day, as the 64-cap budget
-    /// allows (default 3 days when called without a budget), skipping
+    /// allows, skipping
     /// anything the page already marked done today; refill on launch.
-    static func scheduleTodayTasks(_ center: UNUserNotificationCenter,
-                                   days: Int = 3, extraEvents: Int = 0) {
+    private static func scheduleTodayTasks(_ center: UNUserNotificationCenter,
+                                   days: Int, extraEvents: Int, writes: DispatchGroup) {
         guard SakinaNotify.todayTasksReminders else { return }
         let wird = SakinaNotify.smartWird
         let wirdRemind = SakinaNotify.smartWirdRemind
@@ -2684,7 +2704,7 @@ enum PrayerScheduler {
             let limit = dayOffset < days ? candidates.count : extraEvents
             for (_, request) in candidates
                 .sorted(by: { $0.0 < $1.0 }).prefix(limit) {
-                center.add(request)
+                addScheduled(request, to: center, writes: writes)
             }
         }
     }
@@ -2745,8 +2765,8 @@ enum PrayerScheduler {
     /// `scheduleSlots` events are armed and refilled on every
     /// launch/foreground/background refresh (scheduleAll).
     static let scheduleSlots = 20
-    static func scheduleAdhkarSalawat(
-        _ center: UNUserNotificationCenter) {
+    private static func scheduleAdhkarSalawat(
+        _ center: UNUserNotificationCenter, writes: DispatchGroup) {
         let events = SakinaNotify.scheduleEvents()
         guard !events.isEmpty else { return }
         let cal = Calendar.current
@@ -2773,11 +2793,11 @@ enum PrayerScheduler {
                               countSalawat: true)
                     applyAudible(content,
                                  soundName: SakinaNotify.salawatSoundName)
-                    center.add(UNNotificationRequest(
+                    addScheduled(UNNotificationRequest(
                         identifier: "salawat-sched-\(stamp)",
                         content: content,
                         trigger: UNCalendarNotificationTrigger(
-                            dateMatching: comps, repeats: false)))
+                            dateMatching: comps, repeats: false)), to: center, writes: writes)
                 } else {
                     guard let dhikr = ev.dhikr else { continue }
                     content.title = "ذِكرك"
@@ -2794,18 +2814,18 @@ enum PrayerScheduler {
                         content.interruptionLevel = .active
                         content.relevanceScore = 0.5
                     }
-                    center.add(UNNotificationRequest(
+                    addScheduled(UNNotificationRequest(
                         identifier: "custom-dhikr-sched-\(stamp)-\(dhikr.id)",
                         content: content,
                         trigger: UNCalendarNotificationTrigger(
-                            dateMatching: comps, repeats: false)))
+                            dateMatching: comps, repeats: false)), to: center, writes: writes)
                 }
                 armed += 1
             }
         }
     }
 
-    static func scheduleSalawat(_ center: UNUserNotificationCenter) {
+    private static func scheduleSalawat(_ center: UNUserNotificationCenter, writes: DispatchGroup) {
         let minutes = SakinaNotify.salawatInterval
         // Only intervals the settings UI offers; a corrupted value must
         // never reach a repeating time-interval trigger.
@@ -2820,10 +2840,10 @@ enum PrayerScheduler {
         stampTask(content, key: "salawat", countSalawat: true)
         // Voice: «صلِّ على النبي، صلى الله عليه وسلم» (salawat.caf, 3.3s)
         applyAudible(content, soundName: SakinaNotify.salawatSoundName)
-        center.add(UNNotificationRequest(
+        addScheduled(UNNotificationRequest(
             identifier: "salawat-reminder", content: content,
             trigger: UNTimeIntervalNotificationTrigger(
-                timeInterval: TimeInterval(minutes * 60), repeats: true)))
+                timeInterval: TimeInterval(minutes * 60), repeats: true)), to: center, writes: writes)
     }
 
     /// Fires a test salawat voice notification in 5 seconds (settings).
