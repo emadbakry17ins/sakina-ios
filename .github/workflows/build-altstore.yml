@@ -1,0 +1,89 @@
+name: Build Sakina IPA for AltStore
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sakina-altstore-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Generate the Sakina project
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate --spec project.yml
+          /usr/bin/xcodebuild -list -project Sakina.xcodeproj
+      - name: Build for iPhone and verify the payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/sakina-build"
+          /usr/bin/xcodebuild -project Sakina.xcodeproj -scheme Sakina \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath "$ROOT/DerivedData" build
+          mkdir -p "$ROOT/package/Payload"
+          /usr/bin/ditto "$ROOT/DerivedData/Build/Products/Release-iphoneos/Sakina.app" \
+            "$ROOT/package/Payload/Sakina.app"
+          APP="$ROOT/package/Payload/Sakina.app"
+          WIDGET="$APP/PlugIns/SakinaWidget.appex"
+          test -x "$APP/Sakina"
+          test -x "$WIDGET/SakinaWidget"
+          for voice in makkah madinah aqsa azhar rifaat abdulbasit husary shuaisha mustafa afasy qatami dosari turkey; do
+            test -s "$APP/adhan-$voice.caf" || { echo "Missing bundled voice: $voice" >&2; exit 1; }
+          done
+          test -s "$APP/adhan.caf"
+          test -s "$APP/PrivacyInfo.xcprivacy"
+          test -s "$WIDGET/PrivacyInfo.xcprivacy"
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$2/Info.plist"; }
+          test "$(plist CFBundleIdentifier "$APP")" = org.neocities.alsakina.sakina
+          test "$(plist CFBundleIdentifier "$WIDGET")" = org.neocities.alsakina.sakina.widget
+          VERSION=$(plist CFBundleShortVersionString "$APP")
+          BUILD=$(plist CFBundleVersion "$APP")
+          test "$(plist CFBundleShortVersionString "$WIDGET")" = "$VERSION"
+          test "$(plist CFBundleVersion "$WIDGET")" = "$BUILD"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BUILD" =~ ^[0-9]+$ ]]
+          (cd "$ROOT/package" && /usr/bin/zip -q -r -y "$ROOT/Sakina-$VERSION-unsigned.ipa" Payload)
+          printf 'SAKINA_VERSION=%s\nSAKINA_BUILD=%s\n' "$VERSION" "$BUILD" >> "$GITHUB_ENV"
+      - name: Embed the shared group request in both targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/sakina-build"
+          APP="$ROOT/package/Payload/Sakina.app"
+          WIDGET="$APP/PlugIns/SakinaWidget.appex"
+          GROUP=group.org.neocities.alsakina.sakina
+          ENT="$ROOT/AltStore.entitlements"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            "<plist version=\"1.0\"><dict><key>com.apple.security.application-groups</key><array><string>$GROUP</string></array></dict></plist>" > "$ENT"
+          /usr/bin/plutil -lint "$ENT"
+          # The ad hoc signatures carry an entitlement request. AltStore still provisions and signs for the device.
+          # Sign the inner bundle first so the outer bundle seal can include it.
+          for bundle in "$WIDGET" "$APP"; do
+            /usr/bin/codesign --force --sign - --timestamp=none --generate-entitlement-der --entitlements "$ENT" "$bundle"
+            /usr/bin/codesign -d --entitlements - --xml "$bundle" > "$ROOT/signed.plist"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.application-groups:0' "$ROOT/signed.plist")" = "$GROUP"
+          done
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
+          mkdir -p out
+          OUT="$PWD/out/Sakina-$SAKINA_VERSION-AltStore.ipa"
+          (cd "$ROOT/package" && /usr/bin/zip -q -r -y "$OUT" Payload)
+          /usr/bin/unzip -tq "$OUT"
+          /usr/bin/shasum -a 256 "$OUT" | awk '{print $1}' > "$OUT.sha256"
+      - name: Attach the AltStore-ready IPA to this Actions run
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sakina-${{ env.SAKINA_VERSION }}-build-${{ env.SAKINA_BUILD }}-AltStore
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
