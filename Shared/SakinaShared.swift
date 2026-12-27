@@ -1409,7 +1409,10 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 SakinaState.updatedAt = Date().timeIntervalSince1970
                 self.refreshNowPlaying()
                 let stamp = Date().timeIntervalSince1970
-                if stamp - self.lastWidgetReload >= 600 {
+                // Twenty-five seconds: while the audio session is active
+                // WidgetKit does not charge these reloads to the budget, and
+                // the widget's bar is self-timed from the entry it gets.
+                if stamp - self.lastWidgetReload >= 25 {
                     self.lastWidgetReload = stamp
                     SakinaWidgetKinds.reloadPlayer()
                 }
