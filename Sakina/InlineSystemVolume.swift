@@ -33,7 +33,7 @@ final class InlineSystemVolume {
 
     /// Apply the thin thumb once per slider and start watching the real
     /// output level, so the bar under the slider shows where the level is.
-    private func style(_ view: MPVolumeView) {
+    private func styleSlider(_ view: MPVolumeView) {
         guard let system = view.subviews.compactMap({ $0 as? UISlider }).first,
               system.tag != 0x5341 else { return }
         system.tag = 0x5341
@@ -122,7 +122,7 @@ final class InlineSystemVolume {
         if view.tintColor != tint { view.tintColor = tint }
         if view.isHidden { view.isHidden = false }
         webView.bringSubviewToFront(view)
-        style(view)
+        styleSlider(view)
         if let bar = levelBar, let host = view.superview {
             host.bringSubviewToFront(bar)
             layoutLevelBar()
