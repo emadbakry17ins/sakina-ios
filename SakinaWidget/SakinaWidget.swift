@@ -22,7 +22,9 @@ struct PrayerTime: Identifiable {
 }
 
 struct PrayerEntry: TimelineEntry {
-    let date: Date
+    // Mutable so the timeline can carry a later paused copy of a playing
+    // entry; TimelineEntry only requires a readable date.
+    var date: Date
     let nextName: String
     let nextTime: String
     let nextDate: Date?
