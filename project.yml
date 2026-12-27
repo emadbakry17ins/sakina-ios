@@ -34,6 +34,7 @@ targets:
             CFBundleURLSchemes: [sakina]
         UILaunchScreen:
           UIColorName: LaunchBackground
+          UIImageName: SplashLogo
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -43,8 +44,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
-        MARKETING_VERSION: "1.3.5"
-        CURRENT_PROJECT_VERSION: "15"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "16"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
   SakinaWidget:
@@ -68,6 +69,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina.widget
-        MARKETING_VERSION: "1.3.5"
-        CURRENT_PROJECT_VERSION: "15"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "16"
         TARGETED_DEVICE_FAMILY: "1"

@@ -155,6 +155,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
         // open. willPresent below fixes that.
         UNUserNotificationCenter.current().delegate = self
         SakinaLegacyPasteboard.removeOnUpgrade()
+        // A cold launch never starts playing. The player keeps its state in
+        // the shared app group, and restoring "playing" there made the app
+        // (and the lock screen / widget) show a run that was not happening:
+        // the system had already torn the audio down, so it was silent while
+        // the counters climbed. Clear the flag at launch; the position is
+        // kept, and only a user action starts playback again.
+        SakinaState.isPlaying = false
+        SakinaState.nativeActive = false
+        SakinaState.updatedAt = Date().timeIntervalSince1970
         // «تم» action on task/adhkar/adhan/salawat notifications.
         PrayerScheduler.registerCategoriesWithDhikr()
         // Background refresh must be registered before launch ends.
@@ -185,6 +194,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
 
     func applicationDidEnterBackground(_ app: UIApplication) {
         Self.scheduleBackgroundRefresh()
+        // Leaving the app with nothing playing must not leave the widget
+        // showing a run. Clear the now-playing entry only when playback is
+        // not actually happening, so real background listening keeps its
+        // lock-screen presence.
+        Task { @MainActor in
+            if !SakinaState.isPlaying { NativePlayer.shared.clearNowPlaying() }
+        }
+    }
+
+    func applicationWillTerminate(_ app: UIApplication) {
+        Task { @MainActor in NativePlayer.shared.clearNowPlaying() }
     }
 
     /// Ask iOS for a refresh roughly a day out. BGAppRefreshTask is

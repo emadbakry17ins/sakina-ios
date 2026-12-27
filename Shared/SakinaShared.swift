@@ -841,6 +841,7 @@ extension Notification.Name {
 final class NativePlayer: NSObject, @unchecked Sendable {
     static let shared = NativePlayer()
     private var player: AVPlayer?
+    private var nowPlayingRefresh: Task<Void, Never>?
     private var itemStatusObservation: NSKeyValueObservation?
     private var playbackStatusObservation: NSKeyValueObservation?
     private var wantsPlayback = false
@@ -1097,7 +1098,11 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         if playing {
             pendingWarmRetry?.cancel(); pendingWarmRetry = nil
             startSleepCountdown()
-        } else { pauseSleepCountdown() }
+            startNowPlayingRefresh()
+        } else {
+            pauseSleepCountdown()
+            stopNowPlayingRefresh()
+        }
         if let track = SakinaState.current { updateNowPlaying(track) }
         notifyChanged()
         SakinaWidgetKinds.reloadPlayer()
@@ -1326,10 +1331,15 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     @MainActor
     private func updateNowPlaying(_ track: SakinaTrack) {
         updateTrackNavigationCommands()
+        // The widget and the lock screen extrapolate from the rate we
+        // publish, so the rate must follow the player itself: a paused,
+        // buffering or torn-down player is 0, never 1.
+        let liveRate = player?.rate ?? 0
+        let rate: Double = (SakinaState.isPlaying && liveRate > 0) ? 1.0 : 0.0
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.reciter,
-            MPNowPlayingInfoPropertyPlaybackRate: SakinaState.isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: rate,
             MPNowPlayingInfoPropertyElapsedPlaybackTime:
                 SakinaState.cleanSeconds(SakinaState.livePosition),
         ]
@@ -1351,7 +1361,55 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         } else if let art = track.artwork {
             fetchArtwork(art, forTrackURL: track.url)
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = info
+        center.playbackState = rate > 0 ? .playing : .paused
+    }
+
+    /// Re-publish the current position so the widget's anchor never ages
+    /// (iOS extrapolates from the last published position at the rate we
+    /// gave it, so a stale anchor shows a drifting clock).
+    @MainActor
+    func refreshNowPlaying() {
+        guard SakinaState.nativeActive, let track = SakinaState.current else { return }
+        updateNowPlaying(track)
+    }
+
+    /// Drop the now-playing entry entirely: used when playback is gone or
+    /// the app is leaving, so a closed app never leaves the widget counting.
+    @MainActor
+    func clearNowPlaying() {
+        nowPlayingRefresh?.cancel(); nowPlayingRefresh = nil
+        let center = MPNowPlayingInfoCenter.default()
+        center.playbackState = .stopped
+        center.nowPlayingInfo = nil
+    }
+
+    @MainActor
+    private func startNowPlayingRefresh() {
+        guard nowPlayingRefresh == nil else { return }
+        nowPlayingRefresh = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 8 * 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard SakinaState.isPlaying else {
+                    self?.nowPlayingRefresh = nil
+                    return
+                }
+                // Heartbeat: the widget and the lock screen use this
+                // timestamp to tell a live run from a stale one.
+                if let t = self.player?.currentTime().seconds, t.isFinite {
+                    SakinaState.position = SakinaState.cleanSeconds(t)
+                }
+                SakinaState.updatedAt = Date().timeIntervalSince1970
+                self.refreshNowPlaying()
+            }
+        }
+    }
+
+    @MainActor
+    private func stopNowPlayingRefresh() {
+        nowPlayingRefresh?.cancel(); nowPlayingRefresh = nil
     }
 
     /// Cover art for Now Playing, fetched once per artwork URL

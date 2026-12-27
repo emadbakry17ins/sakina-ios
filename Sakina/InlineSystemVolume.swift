@@ -13,9 +13,66 @@ final class InlineSystemVolume {
         """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
 
     private var slider: MPVolumeView?
+    private var levelBar: UIView?
+    private var volumeObservation: NSKeyValueObservation?
 
     func hide() {
         slider?.isHidden = true
+        levelBar?.isHidden = true
+    }
+
+    /// A slimmer thumb than the system one, drawn here so it stays a
+    /// single vector-free capsule at any screen scale.
+    private static func thumbImage(diameter: CGFloat) -> UIImage {
+        let size = CGSize(width: diameter, height: diameter)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.white.setFill()
+            context.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
+        }.withRenderingMode(.alwaysTemplate)
+    }
+
+    /// Apply the thin thumb once per slider and start watching the real
+    /// output level, so the bar under the slider shows where the level is.
+    private func style(_ view: MPVolumeView) {
+        guard let system = view.subviews.compactMap({ $0 as? UISlider }).first,
+              system.tag != 0x5341 else { return }
+        system.tag = 0x5341
+        let thumb = Self.thumbImage(diameter: 12)
+        system.setThumbImage(thumb, for: .normal)
+        system.setThumbImage(thumb, for: .highlighted)
+        volumeObservation = AVAudioSession.sharedInstance()
+            .observe(\.outputVolume, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.layoutLevelBar() }
+            }
+        layoutLevelBar()
+    }
+
+    /// Thin capsule under the slider whose width is the system output
+    /// level. It never takes touches; the MPVolumeView keeps them all.
+    private func layoutLevelBar() {
+        guard let slider, let host = slider.superview else { return }
+        let frame = slider.frame
+        guard frame.width > 20, frame.height > 8 else { return }
+        let bar: UIView
+        if let levelBar {
+            bar = levelBar
+        } else {
+            bar = UIView()
+            bar.isUserInteractionEnabled = false
+            bar.layer.cornerRadius = 1.5
+            bar.tag = 0x5342
+            host.addSubview(bar)
+            levelBar = bar
+        }
+        let level = CGFloat(AVAudioSession.sharedInstance().outputVolume)
+        let height: CGFloat = 3
+        bar.frame = CGRect(x: frame.minX + 6,
+                           y: frame.maxY - height - 1,
+                           width: max(0, (frame.width - 12) * level),
+                           height: height)
+        bar.backgroundColor = slider.tintColor.withAlphaComponent(0.55)
+        bar.isHidden = slider.isHidden
+        host.bringSubviewToFront(bar)
     }
 
     func update(_ body: [String: Any], in webView: WKWebView) {
@@ -65,5 +122,10 @@ final class InlineSystemVolume {
         if view.tintColor != tint { view.tintColor = tint }
         if view.isHidden { view.isHidden = false }
         webView.bringSubviewToFront(view)
+        style(view)
+        if let bar = levelBar, let host = view.superview {
+            host.bringSubviewToFront(bar)
+            layoutLevelBar()
+        }
     }
 }

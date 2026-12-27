@@ -62,8 +62,13 @@ private func snapshot(into entry: inout PrayerEntry) {
         entry.trackTitle = track.title
         entry.reciter = track.reciter.isEmpty ? "سكينة" : track.reciter
     }
-    entry.isPlaying = SakinaState.isPlaying
-    entry.playbackPending = SakinaState.playbackPending
+    // A widget must never claim a run the app is not producing. The shared
+    // state is refreshed while the app is actually playing (the player's
+    // heartbeat), so a stale timestamp means the app is gone: show paused
+    // instead of counting on with no sound.
+    let heartbeatFresh = Date().timeIntervalSince1970 - SakinaState.updatedAt < 900
+    entry.isPlaying = SakinaState.isPlaying && heartbeatFresh
+    entry.playbackPending = SakinaState.playbackPending && heartbeatFresh
     entry.repeatOne = SakinaState.repeatOne
     entry.duration = SakinaState.cleanSeconds(SakinaState.duration)
     entry.position = SakinaState.livePosition
