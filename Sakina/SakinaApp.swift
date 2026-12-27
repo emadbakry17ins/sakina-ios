@@ -164,6 +164,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
         SakinaState.isPlaying = false
         SakinaState.nativeActive = false
         SakinaState.updatedAt = Date().timeIntervalSince1970
+        // A relaunch is also the moment to correct a widget left running by
+        // the previous process, whatever killed it.
+        SakinaWidgetKinds.reloadPlayer()
         // «تم» action on task/adhkar/adhan/salawat notifications.
         PrayerScheduler.registerCategoriesWithDhikr()
         // Background refresh must be registered before launch ends.
