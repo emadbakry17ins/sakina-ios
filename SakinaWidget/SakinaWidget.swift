@@ -146,17 +146,15 @@ struct Provider: TimelineProvider {
             var timeline = entries
             if let live = entries.first, live.transportActive {
                 var stale = live
-                // Thirty minutes, not fifteen: WidgetKit budgets timeline
-                // reloads, so the playing heartbeat's ten-minute refresh
-                // can be deferred. A thirty-minute boundary still stops a
-                // killed app's bar, and two refreshes normally land inside
-                // it so real playback never freezes.
-                stale.date = now.addingTimeInterval(1800)
+                // Twelve minutes: the bar no longer moves on its own, so
+                // this entry only has to turn the playing look off for an
+                // app that died. The heartbeat refreshes every ten minutes
+                // while really playing, so live playback stays "playing".
+                stale.date = now.addingTimeInterval(720)
                 stale.isPlaying = false
                 stale.playbackPending = false
                 if stale.duration > 0 {
-                    stale.position = min(stale.duration,
-                                         live.position + 1800)
+                    stale.position = live.position
                 }
                 timeline.append(stale)
                 timeline.sort { $0.date < $1.date }
@@ -485,21 +483,13 @@ private struct ProgressBlock: View {
     var showTimes = true
     var body: some View {
         VStack(spacing: 3) {
-            if entry.duration > 0, entry.isPlaying {
-                // Live-filling bar without timeline reloads, like music apps.
-                let start = entry.date.addingTimeInterval(-entry.position)
-                let end = start.addingTimeInterval(entry.duration)
-                ProgressView(timerInterval: start...end, countsDown: false)
-                    .progressViewStyle(.linear).tint(themeAccent)
-                if showTimes {
-                    HStack {
-                        Text(start, style: .timer)
-                        Spacer()
-                        Text(timerInterval: entry.date...end, countsDown: true)
-                    }
-                    .font(.caption2).monospacedDigit().foregroundColor(themeText.opacity(0.75))
-                }
-            } else {
+            if entry.duration > 0 {
+                // Deliberately static: the bar and the clocks are drawn from
+                // the last snapshot the app wrote and never advance on their
+                // own. A self-timed bar kept filling after the app was killed,
+                // because nothing could tell the widget the run had ended.
+                // Now the widget can only be as fresh as its last reload, and
+                // a stopped app is never shown as making progress.
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule().fill(themeText.opacity(0.22))
