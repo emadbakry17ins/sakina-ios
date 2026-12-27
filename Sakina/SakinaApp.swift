@@ -455,12 +455,6 @@ struct ContentView: View {
                         .frame(width: min(geo.size.width * 0.78, 340),
                                height: min(geo.size.width * 0.78, 340))
                         .accessibilityLabel("سَكِينَة")
-                    Text("إِلَّا مَنْ أَتَى اللَّهَ بِقَلْبٍ سَلِيمٍ")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.04, green: 0.35,
-                                               blue: 0.25))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
                     Spacer()
                     if splashPhase == .failed {
                         Text("ما قدرناش نحمّل سكينة، اتأكد من النت وحاول تاني")
