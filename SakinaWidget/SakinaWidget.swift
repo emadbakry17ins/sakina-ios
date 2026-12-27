@@ -135,7 +135,26 @@ struct Provider: TimelineProvider {
             let afterPrayer = (entries.first?.nextDate
                                ?? now.addingTimeInterval(3600))
                 .addingTimeInterval(60)
-            completion(Timeline(entries: entries,
+            // A playing entry draws a system-timed bar that fills on its
+            // own, with no reload to stop it. If the app dies while
+            // playing, nothing would freeze that bar until the next
+            // prayer. Insert a paused copy fifteen minutes out — the same
+            // heartbeat window the snapshot trusts — so the bar stops by
+            // itself even when the app never comes back to say so.
+            var timeline = entries
+            if let live = entries.first, live.transportActive {
+                var stale = live
+                stale.date = now.addingTimeInterval(900)
+                stale.isPlaying = false
+                stale.playbackPending = false
+                if stale.duration > 0 {
+                    stale.position = min(stale.duration,
+                                         live.position + 900)
+                }
+                timeline.append(stale)
+                timeline.sort { $0.date < $1.date }
+            }
+            completion(Timeline(entries: timeline,
                                 policy: .after(min(afterPrayer,
                                                    midnight.addingTimeInterval(60)))))
         }

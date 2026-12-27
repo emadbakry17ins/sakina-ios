@@ -204,7 +204,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
     }
 
     func applicationWillTerminate(_ app: UIApplication) {
-        Task { @MainActor in NativePlayer.shared.clearNowPlaying() }
+        Task { @MainActor in
+            NativePlayer.shared.clearNowPlaying()
+            // A dying app must not leave a run behind: the widget and the
+            // lock screen read this flag, and with no process left to
+            // refresh it the bar would keep filling. Write paused here and
+            // reload the widget so it stops now rather than at the stale
+            // boundary.
+            SakinaState.isPlaying = false
+            SakinaState.playbackPending = false
+            SakinaState.updatedAt = Date().timeIntervalSince1970
+            SakinaWidgetKinds.reloadPlayer()
+        }
     }
 
     /// Ask iOS for a refresh roughly a day out. BGAppRefreshTask is
