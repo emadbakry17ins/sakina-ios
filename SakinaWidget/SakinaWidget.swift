@@ -144,12 +144,17 @@ struct Provider: TimelineProvider {
             var timeline = entries
             if let live = entries.first, live.transportActive {
                 var stale = live
-                stale.date = now.addingTimeInterval(900)
+                // Thirty minutes, not fifteen: WidgetKit budgets timeline
+                // reloads, so the playing heartbeat's ten-minute refresh
+                // can be deferred. A thirty-minute boundary still stops a
+                // killed app's bar, and two refreshes normally land inside
+                // it so real playback never freezes.
+                stale.date = now.addingTimeInterval(1800)
                 stale.isPlaying = false
                 stale.playbackPending = false
                 if stale.duration > 0 {
                     stale.position = min(stale.duration,
-                                         live.position + 900)
+                                         live.position + 1800)
                 }
                 timeline.append(stale)
                 timeline.sort { $0.date < $1.date }
