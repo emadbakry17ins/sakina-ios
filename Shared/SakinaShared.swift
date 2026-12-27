@@ -842,6 +842,11 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     static let shared = NativePlayer()
     private var player: AVPlayer?
     private var nowPlayingRefresh: Task<Void, Never>?
+    /// Last time the playing heartbeat asked WidgetKit to rebuild. The
+    /// widget draws a self-timed bar, so its timeline has to be refreshed
+    /// well inside the fifteen-minute stale window or a long surah would
+    /// look paused while it is still playing.
+    private var lastWidgetReload: Double = 0
     private var itemStatusObservation: NSKeyValueObservation?
     private var playbackStatusObservation: NSKeyValueObservation?
     private var wantsPlayback = false
@@ -1403,6 +1408,11 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 }
                 SakinaState.updatedAt = Date().timeIntervalSince1970
                 self.refreshNowPlaying()
+                let stamp = Date().timeIntervalSince1970
+                if stamp - self.lastWidgetReload >= 600 {
+                    self.lastWidgetReload = stamp
+                    SakinaWidgetKinds.reloadPlayer()
+                }
             }
         }
     }
