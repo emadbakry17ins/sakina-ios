@@ -1393,7 +1393,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: 8 * 1_000_000_000)
                 guard let self, !Task.isCancelled else { return }
                 guard SakinaState.isPlaying else {
-                    self?.nowPlayingRefresh = nil
+                    self.nowPlayingRefresh = nil
                     return
                 }
                 // Heartbeat: the widget and the lock screen use this
