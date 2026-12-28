@@ -524,7 +524,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -532,7 +532,9 @@ struct WebView: UIViewRepresentable {
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.userContentController.addUserScript(InlineSystemVolume.capability)
         let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.allowsBackForwardNavigationGestures = true
+        // The web app owns the reader swipe-back (it advertises readerSwipe);
+        // the native gesture would slide a snapshot over the parked list.
+        wv.allowsBackForwardNavigationGestures = false
         wv.navigationDelegate = context.coordinator
         // target=_blank / window.open go through the coordinator's
         // navigation policy instead of dying silently.
