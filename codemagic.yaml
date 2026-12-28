@@ -45,8 +45,8 @@ workflows:
           test -n "$(plist NSSpeechRecognitionUsageDescription "$APP")"
           VERSION=$(plist CFBundleShortVersionString "$APP")
           BUILD=$(plist CFBundleVersion "$APP")
-          test "$VERSION" = 1.4.2
-          test "$BUILD" = 18
+          test "$VERSION" = 1.4.3
+          test "$BUILD" = 19
           test "$(plist CFBundleShortVersionString "$WIDGET")" = "$VERSION"
           test "$(plist CFBundleVersion "$WIDGET")" = "$BUILD"
 
