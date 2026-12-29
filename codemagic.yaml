@@ -42,6 +42,7 @@ workflows:
           test "$(plist CFBundleIdentifier "$WIDGET")" = org.neocities.alsakina.sakina.widget
           test "$(plist WKAppBoundDomains:0 "$APP")" = alsakina.neocities.org
           test -n "$(plist NSMicrophoneUsageDescription "$APP")"
+          test -n "$(plist NSAlarmKitUsageDescription "$APP")"
           test -n "$(plist NSSpeechRecognitionUsageDescription "$APP")"
           VERSION=$(plist CFBundleShortVersionString "$APP")
           BUILD=$(plist CFBundleVersion "$APP")
