@@ -55,8 +55,11 @@ enum SakinaLockLine {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             SakinaShared.defaults.set(capped, forKey: textKey)
         }
+        // Every widget that draws the line, so a change shows at once
+        // instead of waiting for the next prayer-time reload.
         SakinaWidgetKinds.reload([SakinaWidgetKinds.nextPrayer,
-                                  SakinaWidgetKinds.combined])
+                                  SakinaWidgetKinds.combined,
+                                  SakinaWidgetKinds.prayerAdhan])
     }
 
     /// One dhikr per step, chosen from the clock so the app, the widget and any

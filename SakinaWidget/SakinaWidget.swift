@@ -910,6 +910,15 @@ struct PrayerAdhanView: View {
                         Image(systemName: "bell.fill"); Text("متبقي")
                         CountdownText(entry: entry)
                     }.font(.caption)
+                    // The lock-screen line the owner chose in the app
+                    // (rotating dhikr or his own sentence). The adhan widget
+                    // is the one most people keep on the lock screen, so it
+                    // must carry the line too — same entry field the next
+                    // prayer widget reads.
+                    if let line = entry.lockLine, !line.isEmpty {
+                        Text(line).font(.caption2).lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
                 }.widgetAccentable()
             case .systemSmall:
                 ZStack {
@@ -1110,6 +1119,10 @@ struct CombinedView: View {
                         Text("متبقي"); CountdownText(entry: entry)
                         Text("· \(entry.trackTitle)").lineLimit(1)
                     }.font(.caption)
+                    if let line = entry.lockLine, !line.isEmpty {
+                        Text(line).font(.caption2).lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
                 }.widgetAccentable()
             case .systemSmall:
                 ZStack {
