@@ -31,9 +31,11 @@ enum SakinaFajrAlarm {
         guard parts.count == 2,
               (0...23).contains(parts[0]), (0...59).contains(parts[1]) else { return }
 
+        // The stop button is system-provided: AlarmPresentation.Alert has no
+        // stop-button parameter, only an optional secondary one.
         let presentation = AlarmPresentation(alert: AlarmPresentation.Alert(
-            title: "الفجر", stopButton: .stopButton))
-        let attributes = AlarmAttributes(
+            title: "الفجر"))
+        let attributes: AlarmAttributes<SakinaFajrAlarmMetadata> = AlarmAttributes(
             presentation: presentation,
             metadata: SakinaFajrAlarmMetadata(city: context.city),
             tintColor: Color(red: 0.72, green: 0.65, blue: 0.44))
@@ -41,12 +43,12 @@ enum SakinaFajrAlarm {
             time: Alarm.Schedule.Relative.Time(hour: parts[0], minute: parts[1]),
             repeats: .weekly([Locale.Weekday.sunday, .monday, .tuesday,
                               .wednesday, .thursday, .friday, .saturday])))
-        let configuration = AlarmManager.AlarmConfiguration.alarm(
-            schedule: schedule,
-            attributes: attributes,
-            stopIntent: nil,
-            secondaryIntent: nil,
-            sound: .default)
+        let configuration: AlarmManager.AlarmConfiguration<SakinaFajrAlarmMetadata> =
+            AlarmManager.AlarmConfiguration.alarm(
+                schedule: schedule,
+                attributes: attributes,
+                stopIntent: nil,
+                secondaryIntent: nil)
         Task {
             _ = try? await AlarmManager.shared.requestAuthorization()
             _ = try? await AlarmManager.shared.schedule(id: alarmID,
