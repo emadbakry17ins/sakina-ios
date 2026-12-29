@@ -59,7 +59,8 @@ enum SakinaLockLine {
         // instead of waiting for the next prayer-time reload.
         SakinaWidgetKinds.reload([SakinaWidgetKinds.nextPrayer,
                                   SakinaWidgetKinds.combined,
-                                  SakinaWidgetKinds.prayerAdhan])
+                                  SakinaWidgetKinds.prayerAdhan,
+                                  SakinaWidgetKinds.lockLine])
     }
 
     /// One dhikr per step, chosen from the clock so the app, the widget and any

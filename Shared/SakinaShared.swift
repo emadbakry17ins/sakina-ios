@@ -130,6 +130,8 @@ enum SakinaWidgetKinds {
     static let mediaPlayer = "SakinaMediaPlayerWidget"
     static let combined = "SakinaCombinedWidget"
     static let todayTasks = "SakinaTodayTasksWidget"
+    /// The standalone lock-screen line widget.
+    static let lockLine = "SakinaLockLineWidget"
     /// Widgets showing the player (track / position / playing state).
     static let player = [resume, mediaPlayer, combined]
     /// Widgets showing prayer times / adhan / adhkar settings.

@@ -1217,6 +1217,7 @@ struct SakinaWidgetBundle: WidgetBundle {
         NextPrayerWidget()
         AllTimesWidget()
         ResumeWidget()
+        LockLineWidget()
     }
 }
 
@@ -1507,5 +1508,92 @@ struct TodayTasksWidget: Widget {
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge,
                             .accessoryRectangular])
         .contentMarginsDisabled()
+    }
+}
+
+
+// MARK: - 8) سطر شاشة القفل (standalone: a dhikr or his own sentence)
+
+/// A lock-screen widget of its own, so the sentence can sit anywhere on the
+/// lock screen instead of riding inside the prayer widget (Emad, Dec 29).
+/// It reads the same shared keys and the same half-hour rotation as the line
+/// the prayer widgets draw, so all of them always agree.
+struct LockLineEntry: TimelineEntry {
+    let date: Date
+    let line: String?
+}
+
+struct LockLineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> LockLineEntry {
+        LockLineEntry(date: Date(), line: SakinaLockLine.pool.first ?? "سبحان الله")
+    }
+    func getSnapshot(in context: Context, completion: @escaping (LockLineEntry) -> Void) {
+        completion(LockLineEntry(date: Date(), line: SakinaLockLine.line()))
+    }
+    func getTimeline(in context: Context,
+                     completion: @escaping (Timeline<LockLineEntry>) -> Void) {
+        // Pre-scheduled half-hour steps, like the prayer widget's: the line
+        // changes with the app closed and with no extra refresh calls.
+        let now = Date()
+        var entries = [LockLineEntry(date: now, line: SakinaLockLine.line(at: now))]
+        if SakinaLockLine.mode != "off" {
+            var when = now.addingTimeInterval(SakinaLockLine.step)
+            var added = 0
+            while added < 12 {
+                entries.append(LockLineEntry(date: when,
+                                             line: SakinaLockLine.line(at: when)))
+                added += 1
+                when = when.addingTimeInterval(SakinaLockLine.step)
+            }
+        }
+        completion(Timeline(entries: entries,
+                            policy: .after(now.addingTimeInterval(
+                                SakinaLockLine.step * 12))))
+    }
+}
+
+struct LockLineView: View {
+    @Environment(\.widgetFamily) var family
+    var entry: LockLineEntry
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Text(entry.line ?? "سكينة")
+            case .accessoryCircular:
+                Text(entry.line ?? "﷽")
+                    .font(.system(size: 9, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.5)
+                    .widgetAccentable()
+            default: // accessoryRectangular
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("سكينة").font(.caption2)
+                    Text(entry.line ?? "سطر شاشة القفل متوقف")
+                        .font(.caption).bold()
+                        .lineLimit(3)
+                        .minimumScaleFactor(0.7)
+                    Spacer(minLength: 0)
+                }
+                .widgetAccentable()
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
+        .widgetURL(URL(string: "sakina://prayer"))
+    }
+}
+
+struct LockLineWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SakinaLockLineWidget",
+                            provider: LockLineProvider()) {
+            LockLineView(entry: $0)
+        }
+        .configurationDisplayName("سطر شاشة القفل")
+        .description("جملة تكتبها أو ذكر يتغير كل نص ساعة، لوحده على شاشة القفل في أي مكان")
+        .supportedFamilies([.accessoryInline, .accessoryCircular,
+                            .accessoryRectangular])
     }
 }
