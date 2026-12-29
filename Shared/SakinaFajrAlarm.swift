@@ -52,7 +52,8 @@ enum SakinaFajrAlarm {
                 schedule: schedule,
                 attributes: attributes,
                 stopIntent: nil,
-                secondaryIntent: nil)
+                secondaryIntent: nil,
+                sound: .default)
         Task {
             _ = try? await AlarmManager.shared.requestAuthorization()
             _ = try? await AlarmManager.shared.schedule(id: alarmID,
