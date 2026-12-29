@@ -524,7 +524,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -943,6 +943,12 @@ struct WebView: UIViewRepresentable {
                 applyNativeSetting(
                     key: key, value: b["value"],
                     requestId: validatedRequestId(b["requestId"]))
+                return
+            case "lockLine":
+                SakinaLockLine.update(
+                    mode: BridgeInput.string(b["mode"], max: 16),
+                    text: BridgeInput.string(b["text"],
+                                             max: SakinaLockLine.maxLength))
                 return
             case "previewAdhan":
                 previewAdhan(

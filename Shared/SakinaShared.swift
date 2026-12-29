@@ -2141,6 +2141,9 @@ enum PrayerScheduler {
     private static var pendingCompletions: [() -> Void] = []
 
     static func scheduleAll(completion: (() -> Void)? = nil) {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) { SakinaFajrAlarm.sync() }
+        #endif
         gate.lock()
         if let completion { pendingCompletions.append(completion) }
         if inFlight { rerunRequested = true; gate.unlock(); return }

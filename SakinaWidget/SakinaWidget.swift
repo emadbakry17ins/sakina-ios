@@ -53,6 +53,9 @@ struct PrayerEntry: TimelineEntry {
     var adhkarMorning: Bool = true
     var adhkarEvening: Bool = true
     var salawatInterval: Int = 0
+    /// The lock-screen line: a sentence the owner typed, or the rotating
+    /// general-purpose dhikr. Nil when the line is off.
+    var lockLine: String? = nil
 }
 
 private let prayerOrder = [("Fajr", "الفجر"), ("Sunrise", "الشروق"), ("Dhuhr", "الظهر"),
@@ -79,6 +82,7 @@ private func snapshot(into entry: inout PrayerEntry) {
     entry.adhkarMorning = SakinaNotify.adhkarOn("morning")
     entry.adhkarEvening = SakinaNotify.adhkarOn("evening")
     entry.salawatInterval = SakinaNotify.salawatInterval
+    entry.lockLine = SakinaLockLine.line()
 }
 
 struct Provider: TimelineProvider {
@@ -731,6 +735,10 @@ struct NextPrayerView: View {
                     Text("\(entry.nextName) · \(entry.nextTime)").font(.headline)
                     HStack(spacing: 3) { Text("متبقي"); CountdownText(entry: entry) }
                         .font(.caption)
+                    if let line = entry.lockLine, !line.isEmpty {
+                        Text(line).font(.caption2).lineLimit(2)
+                            .minimumScaleFactor(0.75)
+                    }
                 }.widgetAccentable()
             default:
                 ZStack {
