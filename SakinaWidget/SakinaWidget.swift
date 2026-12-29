@@ -162,6 +162,27 @@ struct Provider: TimelineProvider {
                 timeline.append(stale)
                 timeline.sort { $0.date < $1.date }
             }
+            // Rotating lock-screen dhikr: pre-scheduled entries, so the line
+            // changes on its own without extra widget refreshes and without
+            // the app running. Capped at twelve (six hours at half-hour
+            // steps) to keep the timeline small; the prayer-time reload
+            // continues the rotation. Skipped while the player is live — the
+            // widget is a transport then, not a dhikr card.
+            let horizon = min(afterPrayer, midnight.addingTimeInterval(60))
+            if let base = entries.first, !base.transportActive,
+               SakinaLockLine.mode != "off" {
+                var when = now.addingTimeInterval(SakinaLockLine.step)
+                var added = 0
+                while when < horizon && added < 12 {
+                    var step = base
+                    step.date = when
+                    step.lockLine = SakinaLockLine.line(at: when)
+                    timeline.append(step)
+                    added += 1
+                    when = when.addingTimeInterval(SakinaLockLine.step)
+                }
+                timeline.sort { $0.date < $1.date }
+            }
             completion(Timeline(entries: timeline,
                                 policy: .after(min(afterPrayer,
                                                    midnight.addingTimeInterval(60)))))
