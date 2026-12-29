@@ -1,5 +1,60 @@
 import Foundation
 
+/// Fajr alarm settings. They live outside the AlarmKit guard on purpose: the
+/// page writes them on any iOS version, and the bridge compiles everywhere.
+/// Emad (Dec 29, 3:08 PM): the alarm is its own switch now, independent of the
+/// adhan, and it may ring before Fajr by a chosen offset or at a time he picks.
+enum SakinaFajrAlarmSettings {
+    static let modeKey = "fajr-alarm-mode-v1"       // nil = legacy: follow the Fajr adhan
+    static let offsetKey = "fajr-alarm-offset-v1"   // minutes before Fajr
+    static let timeKey = "fajr-alarm-time-v1"       // "HH:MM" for the custom mode
+    static let modes = ["off", "before", "custom"]
+    static let maxOffset = 240
+
+    static var mode: String? {
+        let stored = SakinaShared.defaults.string(forKey: modeKey) ?? ""
+        return modes.contains(stored) ? stored : nil
+    }
+    static var offsetMinutes: Int {
+        let n = SakinaShared.defaults.object(forKey: offsetKey) as? Int ?? 0
+        return min(max(n, 0), maxOffset)
+    }
+    private static func parse(_ raw: String) -> (hour: Int, minute: Int)? {
+        let parts = raw.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 2, (0...23).contains(parts[0]),
+              (0...59).contains(parts[1]) else { return nil }
+        return (parts[0], parts[1])
+    }
+    static var customTime: (hour: Int, minute: Int)? {
+        guard let raw = SakinaShared.defaults.string(forKey: timeKey) else { return nil }
+        return parse(raw)
+    }
+    /// Independent of the adhan switch. With no stored mode the alarm keeps
+    /// the behaviour it had before this setting existed: it follows the Fajr
+    /// adhan switch.
+    static var enabled: Bool {
+        switch mode {
+        case "off": return false
+        case "before", "custom": return true
+        default: return SakinaNotify.adhanOn("Fajr")
+        }
+    }
+    static func update(mode newMode: String?, offset: Int?, time: String?) {
+        if let newMode, modes.contains(newMode) {
+            SakinaShared.defaults.set(newMode, forKey: modeKey)
+        }
+        if let offset {
+            SakinaShared.defaults.set(min(max(offset, 0), maxOffset), forKey: offsetKey)
+        }
+        if let time {
+            let clean = time.trimmingCharacters(in: .whitespaces)
+            if clean.isEmpty || parse(clean) != nil {
+                SakinaShared.defaults.set(clean, forKey: timeKey)
+            }
+        }
+    }
+}
+
 #if canImport(AlarmKit)
 import AlarmKit
 import SwiftUI
@@ -22,14 +77,32 @@ enum SakinaFajrAlarm {
     /// (re)schedules its notifications, so the alarm keeps up with the daily
     /// Fajr shift; a weekly repeat carries it between app launches.
     static func sync() {
-        guard SakinaNotify.adhanOn("fajr") else { cancel(); return }
+        guard SakinaFajrAlarmSettings.enabled else { cancel(); return }
+        // The hour and minute the alarm rings at. Custom mode uses the time he
+        // picked; otherwise it is today's Fajr minus the chosen offset, which
+        // wraps past midnight when the offset is longer than the night.
+        var hour = 0
+        var minute = 0
         let context = PrayerContext.current
-        guard let cached = PrayerScheduler.cachedTimings(date: Date(),
-                                                        context: context),
-              let raw = cached["Fajr"] else { return }
-        let parts = raw.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2,
-              (0...23).contains(parts[0]), (0...59).contains(parts[1]) else { return }
+        if SakinaFajrAlarmSettings.mode == "custom" {
+            guard let picked = SakinaFajrAlarmSettings.customTime
+            else { cancel(); return }
+            hour = picked.hour
+            minute = picked.minute
+        } else {
+            guard let cached = PrayerScheduler.cachedTimings(date: Date(),
+                                                            context: context),
+                  let raw = cached["Fajr"] else { return }
+            let parts = raw.split(separator: ":").compactMap { Int($0) }
+            guard parts.count == 2,
+                  (0...23).contains(parts[0]), (0...59).contains(parts[1])
+            else { return }
+            var total = parts[0] * 60 + parts[1]
+                - SakinaFajrAlarmSettings.offsetMinutes
+            total = ((total % 1440) + 1440) % 1440
+            hour = total / 60
+            minute = total % 60
+        }
 
         // AlarmButton has no built-in .stopButton constant in the released
         // SDK (only init(text:textColor:systemImageName:)); the first button
@@ -44,7 +117,7 @@ enum SakinaFajrAlarm {
             metadata: SakinaFajrAlarmMetadata(city: context.city),
             tintColor: Color(red: 0.72, green: 0.65, blue: 0.44))
         let schedule = Alarm.Schedule.relative(.init(
-            time: Alarm.Schedule.Relative.Time(hour: parts[0], minute: parts[1]),
+            time: Alarm.Schedule.Relative.Time(hour: hour, minute: minute),
             repeats: .weekly([Locale.Weekday.sunday, .monday, .tuesday,
                               .wednesday, .thursday, .friday, .saturday])))
         let configuration: AlarmManager.AlarmConfiguration<SakinaFajrAlarmMetadata> =

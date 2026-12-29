@@ -284,6 +284,8 @@ final class SakinaDefaults: @unchecked Sendable {
     static let knownKeys = ["adhanMaster", "adhan-muezzin", "salawat-interval", "salawat-anchor", "salawat-voice", "salawat-scheduled-voice",
         "adhan-Fajr", "adhan-Dhuhr", "adhan-Asr", "adhan-Maghrib", "adhan-Isha",
         SakinaLockLine.modeKey, SakinaLockLine.textKey,
+        SakinaFajrAlarmSettings.modeKey, SakinaFajrAlarmSettings.offsetKey,
+        SakinaFajrAlarmSettings.timeKey,
         "adhkar-morning", "adhkar-evening",
         "adhkar-morning-hour", "adhkar-morning-minute",
         "adhkar-evening-hour", "adhkar-evening-minute",

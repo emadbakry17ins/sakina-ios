@@ -524,7 +524,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true,fajrAlarm:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -949,6 +949,20 @@ struct WebView: UIViewRepresentable {
                     mode: BridgeInput.string(b["mode"], max: 16),
                     text: BridgeInput.string(b["text"],
                                              max: SakinaLockLine.maxLength))
+                return
+            case "fajrAlarm":
+                // The Fajr alarm is its own setting now (Emad, Dec 29):
+                // independent of the adhan, either a chosen offset before
+                // Fajr or a time he picks himself. Stored on every iOS
+                // version; scheduled only where AlarmKit exists.
+                SakinaFajrAlarmSettings.update(
+                    mode: BridgeInput.string(b["mode"], max: 16),
+                    offset: BridgeInput.int(
+                        b["minutes"], in: 0...SakinaFajrAlarmSettings.maxOffset),
+                    time: BridgeInput.string(b["time"], max: 5))
+                #if canImport(AlarmKit)
+                if #available(iOS 26.0, *) { SakinaFajrAlarm.sync() }
+                #endif
                 return
             case "previewAdhan":
                 previewAdhan(
