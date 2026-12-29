@@ -31,10 +31,14 @@ enum SakinaFajrAlarm {
         guard parts.count == 2,
               (0...23).contains(parts[0]), (0...59).contains(parts[1]) else { return }
 
-        // The stop button is system-provided: AlarmPresentation.Alert has no
-        // stop-button parameter, only an optional secondary one.
+        // AlarmButton has no built-in .stopButton constant in the released
+        // SDK (only init(text:textColor:systemImageName:)); the first button
+        // of an alert is the stop action, and stopping ends the alarm.
+        let stop = AlarmButton(text: "إيقاف", textColor: .white,
+                               systemImageName: "stop.fill")
         let presentation = AlarmPresentation(alert: AlarmPresentation.Alert(
-            title: "الفجر"))
+            title: "الفجر", stopButton: stop,
+            secondaryButton: nil, secondaryButtonBehavior: nil))
         let attributes: AlarmAttributes<SakinaFajrAlarmMetadata> = AlarmAttributes(
             presentation: presentation,
             metadata: SakinaFajrAlarmMetadata(city: context.city),
