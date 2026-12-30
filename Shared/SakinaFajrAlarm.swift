@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 /// Fajr alarm settings. They live outside the AlarmKit guard on purpose: the
 /// page writes them on any iOS version, and the bridge compiles everywhere.
@@ -52,6 +53,34 @@ enum SakinaFajrAlarmSettings {
                 SakinaShared.defaults.set(clean, forKey: timeKey)
             }
         }
+    }
+}
+
+/// Last-resort reminder for the Fajr alarm. AlarmKit rings through silent,
+/// but if the person denied the alarm permission nothing would fire at all —
+/// so the same time is also scheduled as a time-sensitive notification.
+/// It is removed the moment a real alarm is in place, so the two never
+/// double-ring.
+enum SakinaFajrFallback {
+    static let id = "sakina-fajr-fallback"
+    static func schedule(hour: Int, minute: Int) {
+        let content = UNMutableNotificationContent()
+        content.title = "الفجر"
+        content.body = "حان وقت صلاة الفجر."
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        var comps = DateComponents()
+        comps.hour = hour
+        comps.minute = minute
+        let trigger = UNCalendarNotificationTrigger(dateMatching: comps,
+                                                   repeats: true)
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: id, content: content,
+                                  trigger: trigger))
+    }
+    static func cancel() {
+        UNUserNotificationCenter.current()
+            .removePendingNotificationRequests(withIdentifiers: [id])
     }
 }
 
@@ -158,14 +187,17 @@ enum SakinaFajrAlarm {
                 _ = try? await manager.requestAuthorization()
             }
             guard case .authorized = manager.authorizationState else {
-                // Denied (or never granted): AlarmKit refuses every schedule,
-                // so say so instead of pretending the alarm exists.
+                // Denied (or never granted): AlarmKit refuses every schedule.
+                // Say so, and keep a time-sensitive notification on the same
+                // time so Fajr is never silent.
                 note("denied")
+                SakinaFajrFallback.schedule(hour: hour, minute: minute)
                 return
             }
             do {
                 _ = try await manager.schedule(id: alarmID,
                                                configuration: configuration)
+                SakinaFajrFallback.cancel()
                 note(String(format: "scheduled-%02d:%02d", hour, minute))
             } catch {
                 note("failed")
@@ -175,6 +207,7 @@ enum SakinaFajrAlarm {
 
     static func cancel() {
         Task { try? await AlarmManager.shared.cancel(id: alarmID) }
+        SakinaFajrFallback.cancel()
     }
 
     /// Re-schedule right after new timings land, so a cold cache at setup

@@ -978,6 +978,17 @@ struct WebView: UIViewRepresentable {
                     text: BridgeInput.string(b["text"],
                                              max: SakinaLockLine.maxLength))
                 return
+            case "fajrAlarmStatus":
+                // The card asks what actually happened to the alarm, so it
+                // can show «متسجل لفجر بكرة ٥:١٣» or the real reason instead
+                // of the localStorage echo it used to print.
+                var status = "unsupported"
+                #if canImport(AlarmKit)
+                if #available(iOS 26.0, *) { status = SakinaFajrAlarm.status() }
+                #endif
+                callPageFunction("__sakinaFajrAlarmStatus",
+                                 payload: ["status": status])
+                return
             case "fajrAlarm":
                 // The Fajr alarm is its own setting now (Emad, Dec 29):
                 // independent of the adhan, either a chosen offset before
