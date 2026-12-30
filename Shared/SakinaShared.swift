@@ -3027,6 +3027,12 @@ enum PrayerScheduler {
             .keys(withPrefix: "prayer-v3-timings-")) {
             SakinaShared.defaults.removeObject(forKey: $0)
         }
+        // The Fajr alarm schedules from this cache; scheduling that ran
+        // before these timings existed would have found nothing (Dec 30:
+        // the alarm never rang). Re-run it the moment they land.
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) { SakinaFajrAlarm.resyncAfterTimings() }
+        #endif
     }
 
     /// A timings payload is usable only complete and well-formed:

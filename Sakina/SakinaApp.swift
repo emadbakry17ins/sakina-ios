@@ -447,6 +447,14 @@ struct ContentView: View {
             // page re-requests it if reading resumes.
             if phase != .active {
                 UIApplication.shared.isIdleTimerDisabled = false
+            } else {
+                // Coming back to the foreground is the moment the prayer
+                // cache and the alarm's authorization are both current:
+                // re-sync so a cold cache at setup time cannot leave the
+                // Fajr alarm unscheduled for the next morning.
+                #if canImport(AlarmKit)
+                if #available(iOS 26.0, *) { SakinaFajrAlarm.sync() }
+                #endif
             }
         }
     }

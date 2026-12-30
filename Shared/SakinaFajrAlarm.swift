@@ -73,11 +73,23 @@ enum SakinaFajrAlarm {
     /// Stable id: scheduling again replaces the same alarm instead of stacking.
     static let alarmID = UUID(uuidString: "6F1B0A52-9C3E-4E0B-9C21-2B7A5F0C4D11")!
 
+    /// What the last attempt actually did: "scheduled-HH:MM", "denied",
+    /// "no-timings", "failed" or "off". The page reads it so the card can
+    /// stop claiming «محفوظ في التطبيق» when no alarm exists (Dec 30: the
+    /// alarm did not ring and nothing anywhere said so).
+    static let statusKey = "fajr-alarm-status-v1"
+    static func status() -> String {
+        SakinaShared.defaults.string(forKey: statusKey) ?? "unknown"
+    }
+    private static func note(_ value: String) {
+        SakinaShared.defaults.set(value, forKey: statusKey)
+    }
+
     /// Follow the cached Fajr time of the current city. Called whenever the app
     /// (re)schedules its notifications, so the alarm keeps up with the daily
     /// Fajr shift; a weekly repeat carries it between app launches.
-    static func sync() {
-        guard SakinaFajrAlarmSettings.enabled else { cancel(); return }
+    static func sync(retryWithoutCache: Bool = true) {
+        guard SakinaFajrAlarmSettings.enabled else { cancel(); note("off"); return }
         // The hour and minute the alarm rings at. Custom mode uses the time he
         // picked; otherwise it is today's Fajr minus the chosen offset, which
         // wraps past midnight when the offset is longer than the night.
@@ -86,13 +98,26 @@ enum SakinaFajrAlarm {
         let context = PrayerContext.current
         if SakinaFajrAlarmSettings.mode == "custom" {
             guard let picked = SakinaFajrAlarmSettings.customTime
-            else { cancel(); return }
+            else { cancel(); note("off"); return }
             hour = picked.hour
             minute = picked.minute
         } else {
+            // Today's Fajr must be known before anything can be scheduled.
+            // It arrives asynchronously from the network, so a cold cache is
+            // normal right after setup: fetch it once, then schedule. Never
+            // return silently here — that is how the alarm disappeared.
             guard let cached = PrayerScheduler.cachedTimings(date: Date(),
                                                             context: context),
-                  let raw = cached["Fajr"] else { return }
+                  let raw = cached["Fajr"] else {
+                note("no-timings")
+                if retryWithoutCache {
+                    PrayerScheduler.fetchTimings(date: Date(),
+                                                 context: context) { _ in
+                        sync(retryWithoutCache: false)
+                    }
+                }
+                return
+            }
             let parts = raw.split(separator: ":").compactMap { Int($0) }
             guard parts.count == 2,
                   (0...23).contains(parts[0]), (0...59).contains(parts[1])
@@ -128,14 +153,35 @@ enum SakinaFajrAlarm {
                 secondaryIntent: nil,
                 sound: .default)
         Task {
-            _ = try? await AlarmManager.shared.requestAuthorization()
-            _ = try? await AlarmManager.shared.schedule(id: alarmID,
-                                                       configuration: configuration)
+            let manager = AlarmManager.shared
+            if case .notDetermined = manager.authorizationState {
+                _ = try? await manager.requestAuthorization()
+            }
+            guard case .authorized = manager.authorizationState else {
+                // Denied (or never granted): AlarmKit refuses every schedule,
+                // so say so instead of pretending the alarm exists.
+                note("denied")
+                return
+            }
+            do {
+                _ = try await manager.schedule(id: alarmID,
+                                               configuration: configuration)
+                note(String(format: "scheduled-%02d:%02d", hour, minute))
+            } catch {
+                note("failed")
+            }
         }
     }
 
     static func cancel() {
         Task { try? await AlarmManager.shared.cancel(id: alarmID) }
+    }
+
+    /// Re-schedule right after new timings land, so a cold cache at setup
+    /// time cannot leave the switch on with no alarm behind it.
+    static func resyncAfterTimings() {
+        guard SakinaFajrAlarmSettings.enabled else { return }
+        sync(retryWithoutCache: false)
     }
 }
 #endif
