@@ -552,7 +552,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true,fajrAlarm:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true,fajrAlarm:true,qiblaCompass:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -594,6 +594,7 @@ struct WebView: UIViewRepresentable {
         coordinator.inlineSystemVolume.hide()
         coordinator.cancelWakeLock()
         coordinator.stopPreview()
+        coordinator.qibla.stop()
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         uiView.uiDelegate = nil
@@ -606,6 +607,7 @@ struct WebView: UIViewRepresentable {
                              CLLocationManagerDelegate,
                              AVAudioPlayerDelegate,
                              ASWebAuthenticationPresentationContextProviding {
+        let qibla = QiblaCompass()
         // Bridge: mirror the page player's current track/position into the
         // shared App Group so widget AudioPlaybackIntents can play/pause/next
         // natively WITHOUT opening the app.
@@ -930,6 +932,13 @@ struct WebView: UIViewRepresentable {
                 requestNativeLocation(); return
             case "getNativeState":
                 pushNativeState(); return
+            case "qiblaStart":
+                qibla.onUpdate = { [weak self] value in
+                    self?.callOfficialPage("__sakinaHeading", value: value)
+                }
+                qibla.start(); return
+            case "qiblaStop":
+                qibla.stop(); return
             case "sharedPrayer":
                 prayerRequest(b); return
             case "systemGoogleLogin":
