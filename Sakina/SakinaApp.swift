@@ -14,6 +14,22 @@ struct SakinaApp: App {
     var body: some Scene { WindowGroup { ContentView() } }
 }
 
+/// One owner for the shared audio session. The recitation plays through the
+/// web view's media element, the adhan/dhikr/preview through AVAudioPlayer and
+/// the widget hand-off through AVPlayer; all three need the same .playback
+/// category, and nothing may drop it to a category iOS silences in the
+/// background or deactivate the session under a playing recitation.
+enum SakinaAudioSession {
+    /// Set the category without activating, so opening the app never
+    /// interrupts whatever the person is already listening to. The web
+    /// view activates the session itself when its media element plays.
+    static func own(activate: Bool = false) {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+        if activate { try? session.setActive(true) }
+    }
+}
+
 /// Speaks a user-written dhikr in Arabic (foreground / on tap).
 /// Honest iOS limit: a closed-app notification cannot run TTS;
 /// it shows the text, and tapping it speaks the dhikr here.
@@ -86,15 +102,14 @@ final class DhikrSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
     private func restoreSession() {
         guard let saved = savedSession else { return }
         savedSession = nil
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(saved.category, mode: saved.mode,
-                                 options: saved.options)
-        // Only deactivate (un-ducking other apps) when nothing of ours
-        // is playing; if the native player is live its session must
-        // stay active under the restored category.
-        if !SakinaState.isPlaying {
-            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
-        }
+        _ = saved
+        // Put the shared session back to .playback instead of whatever it
+        // was before the dhikr: restoring the old category (usually
+        // .soloAmbient) and deactivating it here used to cut the page's
+        // recitation the moment a scheduled dhikr or salawat finished
+        // (Dec 30). The session stays up; the system tears it down when
+        // nothing is playing.
+        SakinaAudioSession.own()
     }
     func speechSynthesizer(_ s: AVSpeechSynthesizer,
                            didFinish utterance: AVSpeechUtterance) {
@@ -167,6 +182,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
         // A relaunch is also the moment to correct a widget left running by
         // the previous process, whatever killed it.
         SakinaWidgetKinds.reloadPlayer()
+        // The page plays recitation through the web view's media element,
+        // which shares the app's audio session. Without .playback iOS stops
+        // that audio the moment the app leaves the foreground (Dec 30:
+        // playback died about 7 minutes in with a 60-minute sleep timer).
+        SakinaAudioSession.own()
         // «تم» action on task/adhkar/adhan/salawat notifications.
         PrayerScheduler.registerCategoriesWithDhikr()
         // Background refresh must be registered before launch ends.
@@ -447,6 +467,14 @@ struct ContentView: View {
             // page re-requests it if reading resumes.
             if phase != .active {
                 UIApplication.shared.isIdleTimerDisabled = false
+            } else {
+                // Coming back to the foreground is the moment the prayer
+                // cache and the alarm's authorization are both current:
+                // re-sync so a cold cache at setup time cannot leave the
+                // Fajr alarm unscheduled for the next morning.
+                #if canImport(AlarmKit)
+                if #available(iOS 26.0, *) { SakinaFajrAlarm.sync() }
+                #endif
             }
         }
     }
@@ -524,7 +552,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true,fajrAlarm:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -532,7 +560,9 @@ struct WebView: UIViewRepresentable {
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.userContentController.addUserScript(InlineSystemVolume.capability)
         let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.allowsBackForwardNavigationGestures = true
+        // The web app owns the reader swipe-back (it advertises readerSwipe);
+        // the native gesture would slide a snapshot over the parked list.
+        wv.allowsBackForwardNavigationGestures = false
         wv.navigationDelegate = context.coordinator
         // target=_blank / window.open go through the coordinator's
         // navigation policy instead of dying silently.
@@ -942,6 +972,37 @@ struct WebView: UIViewRepresentable {
                     key: key, value: b["value"],
                     requestId: validatedRequestId(b["requestId"]))
                 return
+            case "lockLine":
+                SakinaLockLine.update(
+                    mode: BridgeInput.string(b["mode"], max: 16),
+                    text: BridgeInput.string(b["text"],
+                                             max: SakinaLockLine.maxLength))
+                return
+            case "fajrAlarmStatus":
+                // The card asks what actually happened to the alarm, so it
+                // can show «متسجل لفجر بكرة ٥:١٣» or the real reason instead
+                // of the localStorage echo it used to print.
+                var status = "unsupported"
+                #if canImport(AlarmKit)
+                if #available(iOS 26.0, *) { status = SakinaFajrAlarm.status() }
+                #endif
+                callPageFunction("__sakinaFajrAlarmStatus",
+                                 payload: ["status": status])
+                return
+            case "fajrAlarm":
+                // The Fajr alarm is its own setting now (Emad, Dec 29):
+                // independent of the adhan, either a chosen offset before
+                // Fajr or a time he picks himself. Stored on every iOS
+                // version; scheduled only where AlarmKit exists.
+                SakinaFajrAlarmSettings.update(
+                    mode: BridgeInput.string(b["mode"], max: 16),
+                    offset: BridgeInput.int(
+                        b["minutes"], in: 0...SakinaFajrAlarmSettings.maxOffset),
+                    time: BridgeInput.string(b["time"], max: 5))
+                #if canImport(AlarmKit)
+                if #available(iOS 26.0, *) { SakinaFajrAlarm.sync() }
+                #endif
+                return
             case "previewAdhan":
                 previewAdhan(
                     voiceId: BridgeInput.string(b["voiceId"], max: 64),
@@ -962,6 +1023,9 @@ struct WebView: UIViewRepresentable {
             case "getPlaybackState":
                 pushPlaybackState(); return
             case "syncQueue":
+                // The page is starting (or taking over) a queue: make sure
+                // the shared session is live under .playback.
+                SakinaAudioSession.own(activate: true)
                 // Page playlist -> native queue, so widget next/prev and
                 // the in-app playlist are the same queue. Current track
                 // and position are untouched.
@@ -1688,9 +1752,8 @@ struct WebView: UIViewRepresentable {
             previewRequestId = nil
             previewVoiceId = nil
             callPageFunction("__sakinaPreviewResult", payload: message)
-            if !SakinaState.isPlaying {
-                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-            }
+            // Never deactivate: the page's recitation shares this session.
+            SakinaAudioSession.own()
         }
         private func previewAdhan(voiceId: String?,
                                   requestId: Any?) {

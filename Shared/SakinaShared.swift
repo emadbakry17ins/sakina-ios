@@ -130,6 +130,8 @@ enum SakinaWidgetKinds {
     static let mediaPlayer = "SakinaMediaPlayerWidget"
     static let combined = "SakinaCombinedWidget"
     static let todayTasks = "SakinaTodayTasksWidget"
+    /// The standalone lock-screen line widget.
+    static let lockLine = "SakinaLockLineWidget"
     /// Widgets showing the player (track / position / playing state).
     static let player = [resume, mediaPlayer, combined]
     /// Widgets showing prayer times / adhan / adhkar settings.
@@ -283,6 +285,9 @@ final class SakinaDefaults: @unchecked Sendable {
     }
     static let knownKeys = ["adhanMaster", "adhan-muezzin", "salawat-interval", "salawat-anchor", "salawat-voice", "salawat-scheduled-voice",
         "adhan-Fajr", "adhan-Dhuhr", "adhan-Asr", "adhan-Maghrib", "adhan-Isha",
+        SakinaLockLine.modeKey, SakinaLockLine.textKey,
+        SakinaFajrAlarmSettings.modeKey, SakinaFajrAlarmSettings.offsetKey,
+        SakinaFajrAlarmSettings.timeKey,
         "adhkar-morning", "adhkar-evening",
         "adhkar-morning-hour", "adhkar-morning-minute",
         "adhkar-evening-hour", "adhkar-evening-minute",
@@ -2141,6 +2146,9 @@ enum PrayerScheduler {
     private static var pendingCompletions: [() -> Void] = []
 
     static func scheduleAll(completion: (() -> Void)? = nil) {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) { SakinaFajrAlarm.sync() }
+        #endif
         gate.lock()
         if let completion { pendingCompletions.append(completion) }
         if inFlight { rerunRequested = true; gate.unlock(); return }
@@ -3019,6 +3027,12 @@ enum PrayerScheduler {
             .keys(withPrefix: "prayer-v3-timings-")) {
             SakinaShared.defaults.removeObject(forKey: $0)
         }
+        // The Fajr alarm schedules from this cache; scheduling that ran
+        // before these timings existed would have found nothing (Dec 30:
+        // the alarm never rang). Re-run it the moment they land.
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) { SakinaFajrAlarm.resyncAfterTimings() }
+        #endif
     }
 
     /// A timings payload is usable only complete and well-formed:

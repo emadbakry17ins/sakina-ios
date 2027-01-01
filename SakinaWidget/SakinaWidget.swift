@@ -53,6 +53,9 @@ struct PrayerEntry: TimelineEntry {
     var adhkarMorning: Bool = true
     var adhkarEvening: Bool = true
     var salawatInterval: Int = 0
+    /// The lock-screen line: a sentence the owner typed, or the rotating
+    /// general-purpose dhikr. Nil when the line is off.
+    var lockLine: String? = nil
 }
 
 private let prayerOrder = [("Fajr", "الفجر"), ("Sunrise", "الشروق"), ("Dhuhr", "الظهر"),
@@ -79,6 +82,7 @@ private func snapshot(into entry: inout PrayerEntry) {
     entry.adhkarMorning = SakinaNotify.adhkarOn("morning")
     entry.adhkarEvening = SakinaNotify.adhkarOn("evening")
     entry.salawatInterval = SakinaNotify.salawatInterval
+    entry.lockLine = SakinaLockLine.line()
 }
 
 struct Provider: TimelineProvider {
@@ -156,6 +160,27 @@ struct Provider: TimelineProvider {
                     stale.position = min(stale.duration, live.position + 90)
                 }
                 timeline.append(stale)
+                timeline.sort { $0.date < $1.date }
+            }
+            // Rotating lock-screen dhikr: pre-scheduled entries, so the line
+            // changes on its own without extra widget refreshes and without
+            // the app running. Capped at twelve (six hours at half-hour
+            // steps) to keep the timeline small; the prayer-time reload
+            // continues the rotation. Skipped while the player is live — the
+            // widget is a transport then, not a dhikr card.
+            let horizon = min(afterPrayer, midnight.addingTimeInterval(60))
+            if let base = entries.first, !base.transportActive,
+               SakinaLockLine.mode != "off" {
+                var when = now.addingTimeInterval(SakinaLockLine.step)
+                var added = 0
+                while when < horizon && added < 12 {
+                    var step = base
+                    step.date = when
+                    step.lockLine = SakinaLockLine.line(at: when)
+                    timeline.append(step)
+                    added += 1
+                    when = when.addingTimeInterval(SakinaLockLine.step)
+                }
                 timeline.sort { $0.date < $1.date }
             }
             completion(Timeline(entries: timeline,
@@ -731,6 +756,10 @@ struct NextPrayerView: View {
                     Text("\(entry.nextName) · \(entry.nextTime)").font(.headline)
                     HStack(spacing: 3) { Text("متبقي"); CountdownText(entry: entry) }
                         .font(.caption)
+                    if let line = entry.lockLine, !line.isEmpty {
+                        Text(line).font(.caption2).lineLimit(2)
+                            .minimumScaleFactor(0.75)
+                    }
                 }.widgetAccentable()
             default:
                 ZStack {
@@ -881,6 +910,15 @@ struct PrayerAdhanView: View {
                         Image(systemName: "bell.fill"); Text("متبقي")
                         CountdownText(entry: entry)
                     }.font(.caption)
+                    // The lock-screen line the owner chose in the app
+                    // (rotating dhikr or his own sentence). The adhan widget
+                    // is the one most people keep on the lock screen, so it
+                    // must carry the line too — same entry field the next
+                    // prayer widget reads.
+                    if let line = entry.lockLine, !line.isEmpty {
+                        Text(line).font(.caption2).lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
                 }.widgetAccentable()
             case .systemSmall:
                 ZStack {
@@ -1081,6 +1119,10 @@ struct CombinedView: View {
                         Text("متبقي"); CountdownText(entry: entry)
                         Text("· \(entry.trackTitle)").lineLimit(1)
                     }.font(.caption)
+                    if let line = entry.lockLine, !line.isEmpty {
+                        Text(line).font(.caption2).lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
                 }.widgetAccentable()
             case .systemSmall:
                 ZStack {
@@ -1175,6 +1217,7 @@ struct SakinaWidgetBundle: WidgetBundle {
         NextPrayerWidget()
         AllTimesWidget()
         ResumeWidget()
+        LockLineWidget()
     }
 }
 
@@ -1465,5 +1508,92 @@ struct TodayTasksWidget: Widget {
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge,
                             .accessoryRectangular])
         .contentMarginsDisabled()
+    }
+}
+
+
+// MARK: - 8) سطر شاشة القفل (standalone: a dhikr or his own sentence)
+
+/// A lock-screen widget of its own, so the sentence can sit anywhere on the
+/// lock screen instead of riding inside the prayer widget (Emad, Dec 29).
+/// It reads the same shared keys and the same half-hour rotation as the line
+/// the prayer widgets draw, so all of them always agree.
+struct LockLineEntry: TimelineEntry {
+    let date: Date
+    let line: String?
+}
+
+struct LockLineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> LockLineEntry {
+        LockLineEntry(date: Date(), line: SakinaLockLine.pool.first ?? "سبحان الله")
+    }
+    func getSnapshot(in context: Context, completion: @escaping (LockLineEntry) -> Void) {
+        completion(LockLineEntry(date: Date(), line: SakinaLockLine.line()))
+    }
+    func getTimeline(in context: Context,
+                     completion: @escaping (Timeline<LockLineEntry>) -> Void) {
+        // Pre-scheduled half-hour steps, like the prayer widget's: the line
+        // changes with the app closed and with no extra refresh calls.
+        let now = Date()
+        var entries = [LockLineEntry(date: now, line: SakinaLockLine.line(at: now))]
+        if SakinaLockLine.mode != "off" {
+            var when = now.addingTimeInterval(SakinaLockLine.step)
+            var added = 0
+            while added < 12 {
+                entries.append(LockLineEntry(date: when,
+                                             line: SakinaLockLine.line(at: when)))
+                added += 1
+                when = when.addingTimeInterval(SakinaLockLine.step)
+            }
+        }
+        completion(Timeline(entries: entries,
+                            policy: .after(now.addingTimeInterval(
+                                SakinaLockLine.step * 12))))
+    }
+}
+
+struct LockLineView: View {
+    @Environment(\.widgetFamily) var family
+    var entry: LockLineEntry
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Text(entry.line ?? "سكينة")
+            case .accessoryCircular:
+                Text(entry.line ?? "﷽")
+                    .font(.system(size: 9, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.5)
+                    .widgetAccentable()
+            default: // accessoryRectangular
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("سكينة").font(.caption2)
+                    Text(entry.line ?? "سطر شاشة القفل متوقف")
+                        .font(.caption).bold()
+                        .lineLimit(3)
+                        .minimumScaleFactor(0.7)
+                    Spacer(minLength: 0)
+                }
+                .widgetAccentable()
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
+        .widgetURL(URL(string: "sakina://prayer"))
+    }
+}
+
+struct LockLineWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SakinaLockLineWidget",
+                            provider: LockLineProvider()) {
+            LockLineView(entry: $0)
+        }
+        .configurationDisplayName("سطر شاشة القفل")
+        .description("جملة تكتبها أو ذكر يتغير كل نص ساعة، لوحده على شاشة القفل في أي مكان")
+        .supportedFamilies([.accessoryInline, .accessoryCircular,
+                            .accessoryRectangular])
     }
 }
