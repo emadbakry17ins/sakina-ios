@@ -659,6 +659,29 @@ struct WebView: UIViewRepresentable {
           renderNativeControls(); applySavedLocation(false);
           setTimeout(function(){applySavedLocation(true);},2500);
         };
+        // iOS ended an interruption (a call, or another app such as
+        // TikTok taking the audio session). Native play() only knows the
+        // AVPlayer, so the app asks the page to resume the <audio> it
+        // owns. The element keeps its currentTime across the
+        // interruption, so playback continues where the reader was.
+        window.__sakinaResumeAudio=function(){
+          try{
+            var el=document.getElementById('audio');
+            var all=[];
+            if(el)all.push(el);
+            var list=document.querySelectorAll('audio');
+            for(var i=0;i<list.length;i++)if(list[i]!==el)all.push(list[i]);
+            for(var k=0;k<all.length;k++){
+              var a=all[k];
+              if(!a||!a.getAttribute('src'))continue;
+              if(!a.paused)return true;          // already back
+              if(a.ended)continue;               // finished: nothing to resume
+              try{var pr=a.play();if(pr&&pr.catch)pr.catch(function(){});}catch(e){}
+              return true;
+            }
+          }catch(e){}
+          return false;
+        };
         function applySavedLocation(){
           if(!nativeState||!nativeState.location)return;
           var loc=nativeState.location;
@@ -1427,6 +1450,9 @@ struct WebView: UIViewRepresentable {
                 self, selector: #selector(playbackChanged),
                 name: .sakinaPlaybackChanged, object: nil)
             NotificationCenter.default.addObserver(
+                self, selector: #selector(webResumeRequested),
+                name: .sakinaWebResumeRequested, object: nil)
+            NotificationCenter.default.addObserver(
                 self, selector: #selector(appForegrounded),
                 name: UIApplication.didBecomeActiveNotification, object: nil)
             NotificationCenter.default.addObserver(self,
@@ -1445,6 +1471,17 @@ struct WebView: UIViewRepresentable {
         @objc private func iqamaScheduleSettled() { pushNativeState() }
         @objc private func playbackChanged() {
             DispatchQueue.main.async { [weak self] in self?.pushPlaybackState() }
+        }
+        /// The page owned the sound and the interruption is over: ask it
+        /// to resume. The audio session was already reactivated on the
+        /// native side, which is what makes the page's play() succeed.
+        @objc private func webResumeRequested() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, Self.isOfficialPage(self.webView?.url) else { return }
+                self.webView?.evaluateJavaScript(
+                    "window.__sakinaResumeAudio && window.__sakinaResumeAudio()",
+                    completionHandler: nil)
+            }
         }
         @objc private func appForegrounded() {
             // Reopening Sakina while the widget session plays: the page

@@ -841,6 +841,11 @@ extension Notification.Name {
     /// Posted after every native playback change so the app can push
     /// the fresh state into the web UI (__sakinaNativePlayback).
     static let sakinaPlaybackChanged = Notification.Name("sakinaPlaybackChanged")
+    /// The page owns playback and iOS just ended an interruption (a call,
+    /// or another app such as TikTok taking the audio session). Native
+    /// `play()` cannot touch web-owned audio, so the app layer asks the
+    /// page to resume its own <audio> instead.
+    static let sakinaWebResumeRequested = Notification.Name("sakinaWebResumeRequested")
 }
 
 final class NativePlayer: NSObject, @unchecked Sendable {
@@ -865,6 +870,11 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     /// True only when an interruption (call etc.) paused us, so the
     /// matching interruption-ended may resume — a user pause never does.
     private var resumeAfterInterruption = false
+    /// Same idea for the page's own player: iOS paused the <audio> inside
+    /// the web view, and the page rarely hears a pause event, so it still
+    /// believes it is playing. Remembered here so the matching
+    /// interruption-ended can ask the page to resume.
+    private var webWasPlaying = false
     /// Native sleep timer for widget-owned playback (1.2.4): the
     /// page's own timer cannot stop the native engine once the app
     /// is closed, so "minutes"/"surah" are enforced here. Pausing
@@ -958,14 +968,30 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 guard let self else { return }
                 switch type {
                 case .began:
-                    if self.wantsPlayback || self.player?.timeControlStatus == .playing
+                    if !SakinaState.nativeActive {
+                        // The page owns the sound. iOS paused its <audio>
+                        // element itself and usually sends no pause event
+                        // into the page, so SakinaState still says playing.
+                        if SakinaState.isPlaying { self.webWasPlaying = true }
+                    } else if self.wantsPlayback || self.player?.timeControlStatus == .playing
                         || SakinaState.isPlaying {
                         self.pause()
                         // After pause(): a later user pause clears this.
                         self.resumeAfterInterruption = true
                     }
                 case .ended:
-                    if self.resumeAfterInterruption, shouldResume {
+                    if self.webWasPlaying {
+                        self.webWasPlaying = false
+                        // Only resume while the page still says it is
+                        // playing: a pause the reader made during the
+                        // interruption must win. The session has to be
+                        // active again or the page's play() fails silently.
+                        if SakinaState.isPlaying {
+                            try? AVAudioSession.sharedInstance().setActive(true)
+                            NotificationCenter.default.post(
+                                name: .sakinaWebResumeRequested, object: nil)
+                        }
+                    } else if self.resumeAfterInterruption, shouldResume {
                         self.resumeAfterInterruption = false
                         self.play()
                     } else {
@@ -983,6 +1009,24 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                   AVAudioSession.RouteChangeReason(rawValue: raw)
                     == .oldDeviceUnavailable else { return }
             Task { @MainActor in self?.pause() }
+        }
+
+        // A long call (or the media server dying) resets the audio
+        // session: without reactivating it, nothing plays again until
+        // the app is reopened. Restore both owners, native and page.
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                           object: AVAudioSession.sharedInstance(),
+                           queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                try? AVAudioSession.sharedInstance().setActive(true)
+                if SakinaState.nativeActive {
+                    if SakinaState.isPlaying { self.play() }
+                } else if SakinaState.isPlaying {
+                    NotificationCenter.default.post(
+                        name: .sakinaWebResumeRequested, object: nil)
+                }
+            }
         }
     }
 
