@@ -342,6 +342,9 @@ struct ContentView: View {
     @State private var pendingAction: String?
     @State private var showNotifySettings = false
     @State private var showSystemVolume = false
+    // Native tasmi screen (offline recitation checking). Opened from the
+    // page's «التسميع» tab through sakina://tasmi while the app is open.
+    @State private var showTasmi = false
     // Splash shows once per cold start, driven by real page load
     // progress + stability — never by a fixed timer. It only leaves
     // when the page reports ready, or switches to a retry state if
@@ -430,6 +433,7 @@ struct ContentView: View {
                 // every other widget tap runs in the page, preserving the
                 // silent-open rule (the tap is the explicit press).
                 if url.host == "adhan" { showNotifySettings = true }
+                else if url.host == "tasmi" { showTasmi = true }
                 else if let host = url.host,
                         ["resume", "playpause", "next", "prev",
                          "shuffle", "repeat", "prayer"].contains(host) {
@@ -437,6 +441,7 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showNotifySettings) { NotifySettingsView() }
+            .sheet(isPresented: $showTasmi) { TasmiView() }
             .sheet(isPresented: $showSystemVolume) {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("صوت الوسائط").font(.headline)
