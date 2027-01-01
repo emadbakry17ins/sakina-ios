@@ -442,6 +442,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showNotifySettings) { NotifySettingsView() }
             .sheet(isPresented: $showTasmi) { TasmiView() }
+            .onReceive(NotificationCenter.default.publisher(for: .sakinaOpenTasmi)) { _ in
+                showTasmi = true
+            }
             .sheet(isPresented: $showSystemVolume) {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("صوت الوسائط").font(.headline)
@@ -557,7 +560,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true,fajrAlarm:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true,stopPreview:true,systemVolumeUI:true,iqama:true,iqamaPerPrayer:true,readerSwipe:true,lockLine:true,fajrAlarm:true,tasmi:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -956,6 +959,12 @@ struct WebView: UIViewRepresentable {
                 return
             case "requestLocation":
                 requestNativeLocation(); return
+            case "openTasmi":
+                // The page only offers the button once this build
+                // advertises `tasmi` in __sakinaCapabilities, so an
+                // older app never sends this.
+                NotificationCenter.default.post(name: .sakinaOpenTasmi, object: nil)
+                return
             case "getNativeState":
                 pushNativeState(); return
             case "sharedPrayer":

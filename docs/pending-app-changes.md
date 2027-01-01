@@ -61,3 +61,8 @@
 
 ### ملاحظة بناء
 الكود ده **ما اتبناش** (مفيش Toolchain هنا). أول بناء هو اللي هيكشف أي خطأ ترجمة؛ الملفات الجديدة بتدخل الهدف تلقائيًا لأن `project.yml` بياخد `Sakina` بالكامل.
+
+### منع ظهور زر «التسميع» قبل النسخة اللي بتدعمه
+- التطبيق بيعلن `tasmi:true` في `__sakinaCapabilities` (المكان: `SakinaApp.swift` عند تركيب الـuser script). النسخة ١.٥٠ اللي على الأجهزة مش بتعلنه.
+- الصفحة: `builder/tasmi-gate.js` + `builder/deploy-batch251-tasmi-gate.py` **جاهزين ومش منشورين**. لما ينشروا، التبويب يفضل مخفي إلا لو `__sakinaCapabilities.tasmi` موجود، وساعتها يفتح الشاشة الأصلية عبر `{type:'openTasmi'}` بدل لوحة الويب.
+- التطبيق بيستقبل `openTasmi` ويعرض `TasmiView` كـsheet (وكمان `sakina://tasmi`).

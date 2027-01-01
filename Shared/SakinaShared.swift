@@ -846,6 +846,8 @@ extension Notification.Name {
     /// `play()` cannot touch web-owned audio, so the app layer asks the
     /// page to resume its own <audio> instead.
     static let sakinaWebResumeRequested = Notification.Name("sakinaWebResumeRequested")
+    /// The page's «التسميع» tab asked for the native tasmi screen.
+    static let sakinaOpenTasmi = Notification.Name("sakinaOpenTasmi")
 }
 
 final class NativePlayer: NSObject, @unchecked Sendable {
