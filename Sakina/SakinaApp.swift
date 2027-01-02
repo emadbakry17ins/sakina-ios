@@ -1100,6 +1100,17 @@ struct WebView: UIViewRepresentable {
             let playing = BridgeInput.bool(b["playing"]) ?? false
             let changed = track.title != lastTitle || playing != lastPlaying
             lastTitle = track.title; lastPlaying = playing
+            if playing, changed {
+                // The page owns the sound, and between two surahs the
+                // element can sit idle for a moment; without an owner the
+                // system may drop the session and suspend the web view, so
+                // the next surah never starts. Claim it again on every
+                // transition to playing.
+                SakinaAudioSession.own(activate: true)
+                updateWebWatchdog(playing: true)
+            } else if !playing, changed {
+                updateWebWatchdog(playing: false)
+            }
             let webQueue = BridgeInput.queue(b["queue"])
             SakinaState.save(track: track,
                              queue: webQueue.isEmpty ? nil : webQueue,
@@ -2400,6 +2411,7 @@ struct WebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webView.evaluateJavaScript("window.__sakinaRelayoutSystemVolume?.()")
             pageLoaded = true
+            webProcessReloads = 0
             cancelWakeLock()
             pushNativeState()
             pushPlaybackState()
@@ -2497,6 +2509,78 @@ struct WebView: UIViewRepresentable {
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             inlineSystemVolume.hide()
+            // iOS killed the web content process (memory pressure, a long
+            // night in the background). Leaving a dead page is what makes
+            // the app look closed in the morning: reload and press the
+            // page's own resume, which continues from the saved spot.
+            let wasPlaying = SakinaState.isPlaying && !SakinaState.nativeActive
+            webProcessReloads += 1
+            guard webProcessReloads <= 3 else { return }
+            webView.reload()
+            if wasPlaying { parent.pendingAction = "resume" }
+        }
+
+        // MARK: - Page watchdog (the page owns the sound)
+
+        private var webProcessReloads = 0
+        private var webWatchdog: Timer?
+        private var lastWebSample: (ct: Double, src: String)?
+        private var stalledTicks = 0
+
+        /// Keeps one timer alive only while the page claims to be playing.
+        private func updateWebWatchdog(playing: Bool) {
+            if playing {
+                guard webWatchdog == nil else { return }
+                webWatchdog = Timer.scheduledTimer(withTimeInterval: 8,
+                                                   repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.webWatchdogTick() }
+                }
+            } else {
+                webWatchdog?.invalidate(); webWatchdog = nil
+                lastWebSample = nil; stalledTicks = 0
+            }
+        }
+
+        /// iOS can freeze the page's JavaScript while it is locked: a surah
+        /// ends, `ended` never runs, and the night goes quiet. Ask the page
+        /// what it is doing; if it stopped at the end, press its next; if it
+        /// is stuck mid-track, press its play.
+        @MainActor
+        private func webWatchdogTick() {
+            guard !SakinaState.nativeActive, SakinaState.isPlaying,
+                  performingAction == nil,
+                  let webView, Self.isOfficialPage(webView.url) else { return }
+            webView.evaluateJavaScript(
+                "(function(){var a=document.getElementById('audio');" +
+                "return a?[a.currentTime||0,a.getAttribute('src')||'',a.ended?1:0]:null})()"
+            ) { [weak self] result, _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    guard let r = result as? [Any], r.count == 3 else { return }
+                    let ct = (r[0] as? NSNumber)?.doubleValue ?? 0
+                    let src = (r[1] as? String) ?? ""
+                    let ended = ((r[2] as? NSNumber)?.intValue ?? 0) == 1
+                    guard let webView = self.webView else { return }
+                    if ended {
+                        self.lastWebSample = nil; self.stalledTicks = 0
+                        self.performingAction = "next"
+                        self.runWidgetAction("next", in: webView)
+                        return
+                    }
+                    if let last = self.lastWebSample, last.src == src,
+                       abs(ct - last.ct) < 0.5 {
+                        self.stalledTicks += 1
+                        if self.stalledTicks >= 3 {
+                            self.stalledTicks = 0
+                            self.performingAction = "resume"
+                            self.runWidgetAction("resume", in: webView)
+                        }
+                    } else {
+                        self.stalledTicks = 0
+                    }
+                    self.lastWebSample = (ct, src)
+                }
+            }
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                      withError error: Error) {
